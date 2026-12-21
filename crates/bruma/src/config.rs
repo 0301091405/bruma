@@ -28,7 +28,8 @@ pub struct Config {
     /// off. Only the background process records.
     pub rewind: f32,
     /// Seconds of screen kept for GIFs, at up to thirty pictures a second; 0
-    /// switches it off.
+    /// (the default) switches it off. Keeping the screen thirty times a
+    /// second costs processor and memory all the time, so it is asked for.
     pub clip: f32,
     /// Copy the moment an area is chosen, without stopping to draw.
     pub quick: bool,
@@ -66,7 +67,7 @@ impl Default for Config {
             autosave: false,
             preview: 4.0,
             rewind: 4.0,
-            clip: 10.0,
+            clip: 0.0,
             quick: true,
             games: true,
             links: true,

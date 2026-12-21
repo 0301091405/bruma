@@ -21,6 +21,8 @@ pub enum Command {
     Autostart(Option<bool>),
     /// Print the text recognised in a PNG file.
     Ocr(PathBuf),
+    /// What Windows reports at a screen point.
+    Elements(i32, i32),
     /// Blur the sensitive text in a PNG file.
     /// Open the history page in the browser.
     History,
@@ -73,6 +75,7 @@ USAGE
   bruma lab                            open the test lab: a page to try every feature on
   bruma autostart on|off               start with Windows, or not
   bruma ocr FILE.png                   print the text in a PNG
+  bruma elements X Y                   list what Windows reports at a screen point
   bruma mask FILE.png [-o OUT.png]     blur the sensitive text in a PNG
   bruma edit FILE.png                  open a saved capture and edit it again
   bruma history                        browse and search past captures
@@ -146,6 +149,13 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Some("off") => Ok(Command::Autostart(Some(false))),
             Some(other) => Err(format!("autostart takes 'on' or 'off', not '{other}'")),
         },
+        Some("elements") => {
+            let mut number = || it.next().and_then(|v| v.parse::<i32>().ok());
+            match (number(), number()) {
+                (Some(x), Some(y)) => Ok(Command::Elements(x, y)),
+                _ => Err("elements needs a screen point: X Y".into()),
+            }
+        }
         Some("ocr") => match it.next() {
             Some(file) => Ok(Command::Ocr(PathBuf::from(file))),
             None => Err("ocr needs a PNG file".into()),
@@ -296,6 +306,11 @@ mod tests {
         );
         assert!(parse(&args("autostart maybe")).is_err());
         assert_eq!(parse(&args("ocr a.png")), Ok(Command::Ocr("a.png".into())));
+        assert_eq!(
+            parse(&args("elements 10 -20")),
+            Ok(Command::Elements(10, -20))
+        );
+        assert!(parse(&args("elements 10")).is_err());
         assert!(parse(&args("ocr")).is_err());
         assert_eq!(
             parse(&args("mask a.png")),

@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod duplication;
 #[cfg(windows)]
+pub mod elements;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use self::duplication::{Duplicator, describe as describe_monitors};

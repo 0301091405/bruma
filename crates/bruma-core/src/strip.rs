@@ -108,7 +108,7 @@ impl StripItem {
             StripItem::Tool(Tool::Blur) => "Blur",
             StripItem::Tool(Tool::Focus) => "Focus: keep this sharp",
             StripItem::Tool(Tool::Measure) => "Measure",
-            StripItem::Color => "Ink (click for the next)",
+            StripItem::Color => "Ink (click for colours)",
             StripItem::Undo => "Undo",
             StripItem::Redo => "Redo",
             StripItem::Copy => "Copy and close",

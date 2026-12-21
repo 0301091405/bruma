@@ -61,9 +61,32 @@ pub fn flatten_scaled(
         return screen.crop(area);
     };
     for item in items {
-        draw_annotation(&mut pixmap, item, offset, screen, fonts);
+        draw_annotation(&mut pixmap, item, offset, fonts);
     }
     Image::new(width, height, pixmap.take())
+}
+
+/// `original` with the drawings up to the last censoring one (a blur, a
+/// filled shape) drawn into it, as the capture shows them, and the drawings
+/// after it: what a saved file keeps to be edited again holds nothing a
+/// censor hides, nor anything drawn beneath one. `items` are in the
+/// original's coordinates.
+pub fn burn_censors(
+    original: &Image,
+    items: &[Annotation],
+    fonts: &Fonts,
+    scale: f32,
+) -> (Image, Vec<Annotation>) {
+    match items
+        .iter()
+        .rposition(|item| crate::doc::is_censor(&item.shape))
+    {
+        None => (original.clone(), items.to_vec()),
+        Some(last) => (
+            flatten_scaled(original, &items[..=last], original.bounds(), fonts, scale),
+            items[last + 1..].to_vec(),
+        ),
+    }
 }
 
 /// Reads a PNG into an image. Greyscale and palette images are expanded.
@@ -279,8 +302,11 @@ mod tests {
 
     fn red_rect(rect: Rect) -> Annotation {
         Annotation {
-            shape: Shape::Rect { rect },
-            color: 0,
+            shape: Shape::Rect {
+                rect,
+                filled: false,
+            },
+            color: crate::theme::PALETTE[0],
             stroke: 4.0,
         }
     }
@@ -372,7 +398,7 @@ mod tests {
             shape: Shape::Blur {
                 rect: Rect::new(0.0, 0.0, 64.0, 64.0),
             },
-            color: 0,
+            color: crate::theme::PALETTE[0],
             stroke: 2.0,
         }];
         let out = flatten(&screen, &items, screen.bounds(), &Fonts::empty());
@@ -396,7 +422,7 @@ mod tests {
             shape: Shape::Focus {
                 rect: Rect::new(60.0, 30.0, 80.0, 60.0),
             },
-            color: 0,
+            color: crate::theme::PALETTE[0],
             stroke: 3.0,
         }];
         let out = flatten(&screen, &items, screen.bounds(), &Fonts::empty());
@@ -425,7 +451,7 @@ mod tests {
             shape: Shape::Focus {
                 rect: Rect::new(500.0, 500.0, 10.0, 10.0),
             },
-            color: 0,
+            color: crate::theme::PALETTE[0],
             stroke: 3.0,
         }];
         let out = flatten(&screen, &items, screen.bounds(), &Fonts::empty());
@@ -517,5 +543,61 @@ mod tests {
         let info = reader.next_frame(&mut buf).unwrap();
         assert_eq!((info.width, info.height), (3, 2));
         assert_eq!(&buf[(3 + 1) * 3..(3 + 1) * 3 + 3], &[10, 20, 30]);
+    }
+
+    #[test]
+    fn a_filled_box_hides_everything_beneath() {
+        // Dark, busy text-like stripes under a white filled box.
+        let mut screen = Image::filled(400, 300, [20, 20, 20, 255]);
+        for x in (0..400).step_by(3) {
+            screen.fill_rect(Rect::new(x as f32, 100.0, 1.0, 50.0), [240, 240, 240, 255]);
+        }
+        let item = Annotation {
+            shape: Shape::Rect {
+                rect: Rect::new(50.0, 90.0, 300.0, 70.0),
+                filled: true,
+            },
+            color: [255, 255, 255],
+            stroke: 3.0,
+        };
+        let out = flatten(&screen, &[item], screen.bounds(), &Fonts::empty());
+        for y in 90..160 {
+            for x in 50..350 {
+                assert_eq!(&out.pixel(x, y)[..3], &[255, 255, 255], "{x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blur_over_a_filled_box_shows_only_the_box() {
+        // A white box hides dark stripes; a blur drawn after it overlaps it.
+        let mut screen = Image::filled(400, 300, [20, 20, 20, 255]);
+        for x in (0..400).step_by(3) {
+            screen.fill_rect(Rect::new(x as f32, 100.0, 1.0, 50.0), [240, 240, 240, 255]);
+        }
+        let boxed = Annotation {
+            shape: Shape::Rect {
+                rect: Rect::new(50.0, 90.0, 300.0, 70.0),
+                filled: true,
+            },
+            color: [255, 255, 255],
+            stroke: 3.0,
+        };
+        let blur = Annotation {
+            shape: Shape::Blur {
+                rect: Rect::new(40.0, 80.0, 320.0, 90.0),
+            },
+            color: [255, 255, 255],
+            stroke: 3.0,
+        };
+        let out = flatten(&screen, &[boxed, blur], screen.bounds(), &Fonts::empty());
+        // Further inside than the blur reaches (blocks of 9 px, softened
+        // two blocks further), where it can only mix what is around the
+        // box, not beneath it: only the box's white.
+        for y in 120..130 {
+            for x in 80..320 {
+                assert_eq!(&out.pixel(x, y)[..3], &[255, 255, 255], "{x},{y}");
+            }
+        }
     }
 }

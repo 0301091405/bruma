@@ -47,17 +47,23 @@ The files aren't signed, so SmartScreen may warn you. Choose "More info", then
 - **Copy.** Drag over an area, or click a box, a picture or a window. It's
   copied at once. Click the card that appears to draw on it, or hold `Shift`
   as you let go.
-- **Snap.** Whatever is under the cursor gets an outline. `Tab` steps out to
-  the larger area around it, like the page of a browser, then the window.
+- **Snap.** Whatever is under the cursor gets an outline: a button, a menu
+  item, a picture, a card, the page. Bruma asks Windows about the parts of
+  the application and checks the answer against the picture; where Windows
+  knows nothing, as in games, it goes by the pixels. `Tab` steps out to the
+  larger area around it, then the window.
 - **Links.** Web addresses and QR codes on the screen get a light underline.
   Point at one for a "Copy link" button; the card after a capture offers it
   too. Nothing leaves the computer.
 - **Rewind.** Turn the mouse wheel to go back through the last few seconds.
   `W` selects what changed.
-- **GIF.** `K` turns the last ten seconds into a GIF at 30 frames a second.
+- **GIF.** `K` turns the last seconds into a GIF at 30 frames a second. It is
+  off until turned on in Settings, because keeping the screen 30 times a
+  second costs processor time while something moves.
   Trim it, draw on it, and `Enter` copies it as a file.
 - **Draw.** Arrows, boxes, text, numbered steps, blur and more, right on the
-  screen. There is no separate editor.
+  screen. There is no separate editor. A filled box hides something for
+  good, in any colour: pick one from the picture or type its code.
 - **Games.** `PrintScreen` works in full-screen games too. The game steps
   back while you choose, as it would for `Alt+Tab`, and you're returned to it
   afterwards. If Windows won't let anything show over the game, the whole
@@ -83,6 +89,8 @@ The files aren't signed, so SmartScreen may warn you. Choose "More info", then
 | wheel, `PgUp` `PgDn` | rewind |
 | `W` `K` `J` | what changed, GIF, before/after |
 | `A` `L` `R` `E` | arrow, line, rectangle, ellipse |
+| `R` `R`, `E` `E` | filled rectangle, filled ellipse |
+| `1`-`7`, `I`, `#` | ink, pick a colour from the picture, type a colour |
 | `D` `H` `T` `N` | pen, highlighter, text, numbered step |
 | `B` `O` | blur, focus |
 | `M` `X` | blur private text, copy text |
@@ -104,12 +112,12 @@ kept in `%APPDATA%\bruma\config.toml`.
 No network code, no telemetry, no update check. Captures go to your clipboard,
 your disk and a local history folder, nowhere else.
 
-While Bruma runs it keeps a short recording of the screen in memory for rewind
-and GIFs. It reads only what changes and uses a few percent of one core while
-something on screen keeps moving. While a game or a film fills the screen it
-stops and gives that memory back. On battery it records at half the rate, and
-not at all with the battery saver on. Setting `rewind = 0`
-and `clip = 0` in the settings file turns it off.
+While Bruma runs it keeps the last few seconds of the screen in memory for
+rewind: two pictures a second, and only the parts that changed are read. It
+sleeps while nothing is due, and while a game or a film fills the screen it
+stops and gives that memory back. GIFs, when turned on, keep the screen 30
+times a second, which costs more while something moves. Setting `rewind = 0`
+in the settings file turns recording off.
 
 Running as administrator means anything Bruma starts runs that way too,
 including a command set in `run_after`. Turn it off in Settings if you'd

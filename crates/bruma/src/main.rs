@@ -223,7 +223,7 @@ fn mask(file: &std::path::Path, out: Option<PathBuf>) -> Result<String, String> 
             shape: Shape::Blur {
                 rect: rect.inflate(2.0),
             },
-            color: 0,
+            color: bruma_core::theme::PALETTE[0],
             stroke: 3.0,
         })
         .collect();
@@ -296,6 +296,7 @@ fn main() -> ExitCode {
         Command::Autostart(Some(on)) => platform::set_autostart(on).map(|()| {
             println!("start with Windows: {}", if on { "on" } else { "off" });
         }),
+        Command::Elements(x, y) => elements(x, y),
         Command::Ocr(file) => read_png(&file)
             .and_then(|image| platform::ocr(&image))
             .map(|words| println!("{}", bruma_core::redact::text(&words))),
@@ -415,4 +416,28 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Prints what Windows reports at a screen point, deepest first, for
+/// `bruma elements X Y`.
+fn elements(x: i32, y: i32) -> Result<(), String> {
+    let desktop = platform::windows_and_panes();
+    let window = desktop
+        .windows
+        .iter()
+        .zip(desktop.handles)
+        .find(|(r, _)| r.contains(bruma_core::Point::new(x as f32, y as f32)))
+        .map(|(_, h)| h)
+        .ok_or("no window there")?;
+    let started = std::time::Instant::now();
+    let chain = platform::elements::chain_at(window, x, y)?;
+    for (r, kind) in &chain {
+        println!("{kind:?} {},{} {}x{}", r.x, r.y, r.w, r.h);
+    }
+    println!(
+        "{} elements in {} ms",
+        chain.len(),
+        started.elapsed().as_millis()
+    );
+    Ok(())
 }

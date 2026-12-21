@@ -7,7 +7,6 @@ use tiny_skia::{
 
 use crate::doc::{Annotation, Shape, marker_width, step_radius};
 use crate::geom::{Point, Rect};
-use crate::image::Image;
 use crate::text::{Face, Fonts};
 use crate::theme;
 
@@ -130,17 +129,26 @@ fn draw_arrow(pixmap: &mut Pixmap, from: Point, to: Point, color: [u8; 3], strok
 
 /// Frosts `rect` (screen coordinates): the area is reduced to block averages
 /// and smoothed back up, so what was there can be neither read nor recovered.
-fn draw_blur(pixmap: &mut Pixmap, rect: Rect, offset: Point, screen: &Image, stroke: f32) {
-    let (x0, y0, x1, y1) = screen.pixel_span(rect);
-    if x1 <= x0 || y1 <= y0 {
+/// Pixelates what is already painted in `rect`: the picture and the
+/// drawings made before, so a blur over a filled box shows only the box.
+fn draw_blur(pixmap: &mut Pixmap, rect: Rect, offset: Point, stroke: f32) {
+    let (pw, ph) = (pixmap.width() as f32, pixmap.height() as f32);
+    let r = rect
+        .translate(offset.x, offset.y)
+        .round()
+        .intersect(&Rect::new(0.0, 0.0, pw, ph));
+    if r.is_empty() {
         return;
     }
+    let (x0, y0) = (r.x as u32, r.y as u32);
+    let (x1, y1) = (r.right() as u32, r.bottom() as u32);
     let block = (stroke * 3.0).round().max(6.0) as usize;
     let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
     let mut region = Vec::with_capacity(w * h * 4);
+    let data = pixmap.data();
     for y in y0..y1 {
-        let start = (y as usize * screen.width as usize + x0 as usize) * 4;
-        region.extend_from_slice(&screen.rgba[start..start + w * 4]);
+        let start = (y as usize * pixmap.width() as usize + x0 as usize) * 4;
+        region.extend_from_slice(&data[start..start + w * 4]);
     }
     let mut small = crate::blur::downscale(&region, w, h, block);
     crate::blur::blur(&mut small, 1, 2);
@@ -149,7 +157,7 @@ fn draw_blur(pixmap: &mut Pixmap, rect: Rect, offset: Point, screen: &Image, str
     else {
         return;
     };
-    let (tx, ty) = (x0 as f32 + offset.x, y0 as f32 + offset.y);
+    let (tx, ty) = (x0 as f32, y0 as f32);
     let Some(target) = tiny_skia::Rect::from_xywh(tx, ty, w as f32, h as f32) else {
         return;
     };
@@ -234,15 +242,10 @@ fn draw_measure(
 }
 
 /// Draws one annotation. `offset` is added to every coordinate, so exporting a
-/// selection passes its negated origin. The blur tool samples `screen`.
-pub fn draw_annotation(
-    pixmap: &mut Pixmap,
-    annotation: &Annotation,
-    offset: Point,
-    screen: &Image,
-    fonts: &Fonts,
-) {
-    let color = theme::ink(annotation.color);
+/// selection passes its negated origin. The blur pixelates what is already
+/// painted in `pixmap`, never the raw screen.
+pub fn draw_annotation(pixmap: &mut Pixmap, annotation: &Annotation, offset: Point, fonts: &Fonts) {
+    let color = annotation.color;
     let stroke = annotation.stroke;
     let shift = |p: Point| p.offset(offset.x, offset.y);
     match &annotation.shape {
@@ -260,7 +263,24 @@ pub fn draw_annotation(
                 );
             }
         }
-        Shape::Rect { rect } => {
+        Shape::Rect { rect, filled: true } => {
+            // Solid to the pixel, no soft edge: nothing beneath may show.
+            fill_rect(
+                pixmap,
+                rect.translate(offset.x, offset.y).round(),
+                color,
+                1.0,
+            );
+        }
+        Shape::Ellipse { rect, filled: true } => {
+            let r = rect.translate(offset.x, offset.y);
+            if let Some(path) = tiny_skia::Rect::from_xywh(r.x, r.y, r.w.max(0.01), r.h.max(0.01))
+                .and_then(PathBuilder::from_oval)
+            {
+                fill_path(pixmap, &path, color, 1.0);
+            }
+        }
+        Shape::Rect { rect, .. } => {
             let r = rect.translate(offset.x, offset.y);
             if let Some(tr) = tiny_skia::Rect::from_xywh(r.x, r.y, r.w.max(0.01), r.h.max(0.01)) {
                 let path = PathBuilder::from_rect(tr);
@@ -275,7 +295,7 @@ pub fn draw_annotation(
                 );
             }
         }
-        Shape::Ellipse { rect } => {
+        Shape::Ellipse { rect, .. } => {
             let r = rect.translate(offset.x, offset.y);
             if let Some(path) = tiny_skia::Rect::from_xywh(r.x, r.y, r.w.max(0.01), r.h.max(0.01))
                 .and_then(PathBuilder::from_oval)
@@ -342,7 +362,7 @@ pub fn draw_annotation(
                 theme::contrast(color),
             );
         }
-        Shape::Blur { rect } => draw_blur(pixmap, *rect, offset, screen, stroke),
+        Shape::Blur { rect } => draw_blur(pixmap, *rect, offset, stroke),
         // Focus changes the layer underneath; it is applied before any drawing.
         Shape::Focus { .. } => {}
         Shape::Measure { from, to } => {

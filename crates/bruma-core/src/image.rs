@@ -51,6 +51,80 @@ impl Image {
         Self::new(width, height, rgba)
     }
 
+    /// [`Image::from_bgrx`] into `spare`, a buffer no longer needed (an old
+    /// frame's), so that no fresh memory has to be handed out for it.
+    pub fn from_bgrx_reusing(mut spare: Vec<u8>, width: u32, height: u32, bgrx: &[u8]) -> Self {
+        spare.clear();
+        spare.resize(bgrx.len(), 0);
+        let row = (width as usize * 4).max(4);
+        crate::par::bands(&mut spare, row, |first, band| {
+            let source = &bgrx[first * row..first * row + band.len()];
+            for (out, px) in band.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+                let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                out.copy_from_slice(&screen_to_rgba(v).to_le_bytes());
+            }
+        });
+        Self::new(width, height, spare)
+    }
+
+    /// This image with the parts `areas` taken from the screen bytes `bgrx`
+    /// instead: the next frame when only those parts can have changed. Built
+    /// in `spare` (any buffer no longer needed) where it is large enough.
+    pub fn patched_from_bgrx(
+        &self,
+        width: u32,
+        height: u32,
+        bgrx: &[u8],
+        areas: &[crate::clip::Area],
+        mut spare: Vec<u8>,
+    ) -> Self {
+        spare.clear();
+        spare.extend_from_slice(&self.rgba);
+        let (w, h) = (width as usize, height as usize);
+        for a in areas {
+            let (x1, y1) = ((a.x + a.w).min(w), (a.y + a.h).min(h));
+            for y in a.y.min(h)..y1 {
+                let (from, to) = ((y * w + a.x.min(x1)) * 4, (y * w + x1) * 4);
+                for (out, px) in spare[from..to]
+                    .chunks_exact_mut(4)
+                    .zip(bgrx[from..to].chunks_exact(4))
+                {
+                    let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    out.copy_from_slice(&screen_to_rgba(v).to_le_bytes());
+                }
+            }
+        }
+        Self::new(width, height, spare)
+    }
+
+    /// [`Image::matches_bgrx`] looking only at the parts `areas`: whether
+    /// the screen still shows there what this image shows.
+    pub fn matches_bgrx_in(
+        &self,
+        width: u32,
+        height: u32,
+        bgrx: &[u8],
+        areas: &[crate::clip::Area],
+    ) -> bool {
+        if self.width != width || self.height != height || self.rgba.len() != bgrx.len() {
+            return false;
+        }
+        let (w, h) = (width as usize, height as usize);
+        areas.iter().all(|a| {
+            let (x1, y1) = ((a.x + a.w).min(w), (a.y + a.h).min(h));
+            (a.y.min(h)..y1).all(|y| {
+                let (from, to) = ((y * w + a.x.min(x1)) * 4, (y * w + x1) * 4);
+                self.rgba[from..to]
+                    .chunks_exact(4)
+                    .zip(bgrx[from..to].chunks_exact(4))
+                    .all(|(a, b)| {
+                        u32::from_le_bytes([a[0], a[1], a[2], a[3]])
+                            == screen_to_rgba(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    })
+            })
+        })
+    }
+
     /// Whether this image shows exactly what the screen bytes `bgrx` show.
     /// Nothing is converted or allocated, so asking "has the screen changed?"
     /// costs one pass over memory, and less when the answer is yes.
@@ -173,6 +247,7 @@ impl Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clip::Area;
 
     #[test]
     fn screen_bytes_become_rgba() {
@@ -237,5 +312,47 @@ mod tests {
         let img = Image::filled(100, 100, [255, 255, 255, 255]);
         let r = Rect::new(10.0, 10.0, 50.0, 50.0);
         assert_eq!(img.tighten(r), r);
+    }
+
+    /// A 6x4 screen in BGRX with a distinct value in every pixel.
+    fn screen(seed: u8) -> Vec<u8> {
+        (0..6 * 4)
+            .flat_map(|i| [i as u8, seed, 200 - i as u8, 0])
+            .collect()
+    }
+
+    #[test]
+    fn a_frame_is_the_last_one_with_only_the_changed_parts_redone() {
+        let before = screen(1);
+        let mut after = before.clone();
+        // Pixel (4, 2) and pixel (1, 0) change.
+        for (x, y) in [(4usize, 2usize), (1, 0)] {
+            let i = (y * 6 + x) * 4;
+            after[i..i + 4].copy_from_slice(&[9, 9, 9, 0]);
+        }
+        let last = Image::from_bgrx(6, 4, &before);
+        let areas = [Area::new(4, 2, 1, 1), Area::new(0, 0, 2, 1)];
+        let next = last.patched_from_bgrx(6, 4, &after, &areas, Vec::new());
+        assert_eq!(next, Image::from_bgrx(6, 4, &after));
+        assert!(last.matches_bgrx_in(6, 4, &before, &areas));
+        assert!(!last.matches_bgrx_in(6, 4, &after, &areas));
+        // Outside the areas nothing is looked at.
+        assert!(last.matches_bgrx_in(6, 4, &after, &[Area::new(5, 3, 1, 1)]));
+    }
+
+    #[test]
+    fn a_frame_reuses_the_memory_it_is_given() {
+        let bytes = screen(3);
+        let spare = vec![7u8; 6 * 4 * 4];
+        let at = spare.as_ptr();
+        let image = Image::from_bgrx_reusing(spare, 6, 4, &bytes);
+        assert_eq!(image, Image::from_bgrx(6, 4, &bytes));
+        assert_eq!(image.rgba.as_ptr(), at);
+        let last = Image::from_bgrx(6, 4, &bytes);
+        let spare = vec![0u8; 6 * 4 * 4];
+        let at = spare.as_ptr();
+        let next = last.patched_from_bgrx(6, 4, &bytes, &[], spare);
+        assert_eq!(next.rgba.as_ptr(), at);
+        assert_eq!(next, last);
     }
 }

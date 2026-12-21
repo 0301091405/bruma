@@ -5,11 +5,12 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use bruma_core::Image;
 use bruma_core::doc::Annotation;
+use bruma_core::elements::{Element, ElementKind};
 use bruma_core::redact;
 use bruma_core::session::{Effect, Input, Prefs};
 use bruma_core::text::Fonts;
+use bruma_core::{Image, Point, Rect};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -47,6 +48,14 @@ pub enum UserEvent {
     CardLink {
         capture: u64,
         link: bruma_core::links::Link,
+    },
+    /// What Windows reports under the pointer in capture `capture`, in
+    /// desktop coordinates, deepest first, and how long asking took.
+    Elements {
+        capture: u64,
+        at: (i32, i32),
+        chain: Vec<(Rect, ElementKind)>,
+        ms: u32,
     },
     /// The links found on the frozen screen of capture `capture`, in its
     /// frame `frame`.
@@ -160,6 +169,9 @@ struct App {
     /// What the preview card showed, to show it again with a link found
     /// after it came up.
     card_redo: Option<(Scene, String, Image)>,
+    /// The thread that asks Windows what is under the pointer; started the
+    /// first time it is needed.
+    lookup: Option<platform::elements::Lookup>,
     /// The full-screen game the overlay opened over, to give it the
     /// keyboard back when the overlay closes.
     back_to: Option<isize>,
@@ -426,6 +438,7 @@ impl App {
                     };
                     message = Some(Message::Text(report));
                 }
+                Effect::FindElements(p) => self.find_elements(p),
                 Effect::FindWords(image, origin) => {
                     let words = match platform::ocr(&image) {
                         Ok(words) => words
@@ -594,6 +607,38 @@ impl App {
             });
     }
 
+    /// Asks Windows, away from the overlay's thread, what is at `p` of the
+    /// overlay's picture. Nothing is asked for a capture opened again later,
+    /// whose windows are gone.
+    fn find_elements(&mut self, p: Point) {
+        let Some(overlay) = self.overlay.as_ref() else {
+            return;
+        };
+        let origin = overlay.origin();
+        let (x, y) = (p.x as i32 + origin.0, p.y as i32 + origin.1);
+        let Some(window) = front_window_at(overlay.handles(), x, y) else {
+            return;
+        };
+        let proxy = &self.proxy;
+        let lookup = self.lookup.get_or_insert_with(|| {
+            let proxy = proxy.clone();
+            platform::elements::Lookup::start(move |answer| {
+                let _ = proxy.send_event(UserEvent::Elements {
+                    capture: answer.capture,
+                    at: (answer.x, answer.y),
+                    chain: answer.chain,
+                    ms: answer.ms,
+                });
+            })
+        });
+        lookup.ask(platform::elements::Request {
+            capture: self.capture,
+            x,
+            y,
+            window,
+        });
+    }
+
     /// Closes the overlay, keeping what it learnt for the next capture.
     fn drop_overlay(&mut self) {
         // Remember ink, stroke and snap for the next capture.
@@ -680,7 +725,7 @@ impl App {
             screen: screen.clone(),
             origin,
             windows: platform::windows_and_panes()
-                .0
+                .windows
                 .into_iter()
                 .map(|r| r.translate(-origin.0 as f32, -origin.1 as f32))
                 .collect(),
@@ -1300,6 +1345,34 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            UserEvent::Elements {
+                capture,
+                at,
+                chain,
+                ms,
+            } => {
+                // An answer about an overlay that has closed since is no use.
+                if !fresh(capture, self.capture) {
+                    return;
+                }
+                crate::note(|| {
+                    let deepest = chain
+                        .first()
+                        .map(|(r, k)| format!(", deepest {k:?} {},{} {}x{}", r.x, r.y, r.w, r.h))
+                        .unwrap_or_default();
+                    format!("elements: {} in {ms} ms{deepest}", chain.len())
+                });
+                let effects = match self.overlay.as_mut() {
+                    Some(overlay) => {
+                        let origin = overlay.origin();
+                        let at = Point::new((at.0 - origin.0) as f32, (at.1 - origin.1) as f32);
+                        let chain = to_image(&chain, origin);
+                        overlay.feed(Input::Elements { at, chain })
+                    }
+                    None => Vec::new(),
+                };
+                self.apply(event_loop, effects);
+            }
             UserEvent::Links {
                 capture,
                 frame,
@@ -1382,18 +1455,28 @@ impl ApplicationHandler<UserEvent> for App {
         } else if let Some(toast) = self.toast.as_mut().filter(|t| t.id() == id) {
             match toast.on_event(event) {
                 ToastAction::None => {}
-                ToastAction::Close => self.toast = None,
+                ToastAction::Close => {
+                    // The card is gone, and with it the way back to the
+                    // capture: let go of the screen it held.
+                    self.toast = None;
+                    self.again = None;
+                    self.card_redo = None;
+                }
                 ToastAction::Pin(request) => {
                     self.toast = None;
                     self.again = None;
+                    self.card_redo = None;
                     self.pin(event_loop, request.image, request.at);
                 }
                 ToastAction::Edit => {
                     self.toast = None;
+                    self.card_redo = None;
                     self.edit_again(event_loop);
                 }
                 ToastAction::CopyLink(url, kind) => {
                     self.toast = None;
+                    self.again = None;
+                    self.card_redo = None;
                     let said = match platform::copy_text(&url) {
                         Ok(()) => match kind {
                             bruma_core::links::Kind::Web => "Link copied".to_string(),
@@ -1419,6 +1502,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.toast = None;
             // The card is gone; so is the way back to the capture.
             self.again = None;
+            self.card_redo = None;
             self.exit_when_idle(event_loop);
         }
         // A menu closes when something else comes to the front, even if the
@@ -1460,6 +1544,9 @@ pub fn run(background: bool, config: Config, editing: Option<EditJob>) -> Result
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| e.to_string())?;
+    // Bruma reads no raw device input: without this every mouse report
+    // would wake the program while one of its windows is in front.
+    event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App {
         background,
@@ -1479,6 +1566,7 @@ pub fn run(background: bool, config: Config, editing: Option<EditJob>) -> Result
         scan: None,
         card_link: None,
         card_redo: None,
+        lookup: None,
         back_to: None,
         games_hint: false,
         rewind: None,
@@ -1557,5 +1645,70 @@ mod card_tests {
             !card_offers_link(false, false),
             "not an area of the frozen screen"
         );
+    }
+}
+
+/// The front-most window holding desktop point (`x`, `y`), from a list
+/// front-most first.
+fn front_window_at(handles: &[(Rect, isize)], x: i32, y: i32) -> Option<isize> {
+    let p = Point::new(x as f32, y as f32);
+    handles.iter().find(|(r, _)| r.contains(p)).map(|(_, h)| *h)
+}
+
+/// Elements in desktop coordinates placed on the overlay's picture, whose
+/// top-left pixel is at desktop point `origin`.
+fn to_image(chain: &[(Rect, ElementKind)], origin: (i32, i32)) -> Vec<Element> {
+    chain
+        .iter()
+        .map(|(rect, kind)| Element {
+            rect: rect.translate(-origin.0 as f32, -origin.1 as f32),
+            kind: *kind,
+        })
+        .collect()
+}
+
+/// Whether an answer about capture `answer` still serves capture `current`.
+fn fresh(answer: u64, current: u64) -> bool {
+    answer == current
+}
+
+#[cfg(test)]
+mod element_tests {
+    use super::*;
+    use bruma_core::elements::{Element, ElementKind};
+
+    #[test]
+    fn the_front_window_is_asked() {
+        let handles = [
+            (Rect::new(100.0, 100.0, 300.0, 200.0), 7),
+            (Rect::new(0.0, 0.0, 800.0, 600.0), 3),
+        ];
+        assert_eq!(front_window_at(&handles, 150, 150), Some(7));
+        assert_eq!(front_window_at(&handles, 50, 50), Some(3));
+        assert_eq!(front_window_at(&handles, 900, 50), None);
+    }
+
+    #[test]
+    fn element_rects_are_placed_on_the_image_with_a_negative_origin() {
+        let chain = [(Rect::new(-1800.0, 100.0, 80.0, 30.0), ElementKind::Control)];
+        assert_eq!(
+            to_image(&chain, (-1920, 0)),
+            vec![Element {
+                rect: Rect::new(120.0, 100.0, 80.0, 30.0),
+                kind: ElementKind::Control
+            }]
+        );
+    }
+
+    #[test]
+    fn answers_for_an_old_capture_are_dropped() {
+        assert!(fresh(4, 4));
+        assert!(!fresh(3, 4));
+    }
+
+    #[test]
+    fn a_reopened_capture_asks_nothing() {
+        // An overlay built from a snapshot has no window handles.
+        assert_eq!(front_window_at(&[], 10, 10), None);
     }
 }

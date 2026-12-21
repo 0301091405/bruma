@@ -236,7 +236,19 @@ pub struct Form {
     focus: Option<Item>,
     recording: bool,
     message: Option<String>,
+    /// GIFs about to be turned on, at this length: the panel asks first.
+    asking: Option<f32>,
+    /// Whether "Turn on" has the keyboard's focus in that question, rather
+    /// than "Cancel", where it starts.
+    ask_yes: bool,
 }
+
+/// What the panel says before GIFs are turned on, one line each.
+const ASK_LINES: [&str; 3] = [
+    "GIFs keep the screen thirty times a second.",
+    "That uses more processor and memory,",
+    "all the time. Turn them on?",
+];
 
 impl Form {
     /// A panel in the middle of `area` (the monitor, in the pixmap's
@@ -252,6 +264,42 @@ impl Form {
             focus: None,
             recording: false,
             message: None,
+            asking: None,
+            ask_yes: false,
+        }
+    }
+
+    /// While the panel asks before turning GIFs on: the box, its "Turn on"
+    /// button and its "Cancel" button.
+    pub fn ask_layout(&self) -> Option<(Rect, Rect, Rect)> {
+        self.asking?;
+        let px = |v: f32| self.px(v);
+        let panel = self.layout().panel;
+        let (w, h) = (px(380.0), px(150.0));
+        let at = Rect::new(
+            (panel.x + (panel.w - w) / 2.0).round(),
+            (panel.y + (panel.h - h) / 2.0).round(),
+            w,
+            h,
+        );
+        let (bw, bh) = (px(96.0), px(30.0));
+        let y = at.bottom() - px(18.0) - bh;
+        let cancel = Rect::new(at.right() - px(18.0) - bw, y, bw, bh);
+        let yes = Rect::new(cancel.x - px(10.0) - bw, y, bw, bh);
+        Some((at, yes, cancel))
+    }
+
+    /// Answers the question: GIFs on (`true`) at the length asked for, or
+    /// left off.
+    fn answer(&mut self, yes: bool) -> Vec<Effect> {
+        let Some(clip) = self.asking.take() else {
+            return vec![];
+        };
+        if yes {
+            self.values.clip = clip;
+            vec![Effect::Changed, Effect::Redraw]
+        } else {
+            vec![Effect::Redraw]
         }
     }
 
@@ -430,7 +478,16 @@ impl Form {
         let before = v.clone();
         match item {
             Item::Rewind => v.rewind = step(REWIND_STEPS, v.rewind, up),
-            Item::Clip => v.clip = step(CLIP_STEPS, v.clip, up),
+            Item::Clip => {
+                let next = step(CLIP_STEPS, v.clip, up);
+                // From off to on: ask first, for what it costs.
+                if v.clip <= 0.0 && next > 0.0 {
+                    self.asking = Some(next);
+                    self.ask_yes = false;
+                    return vec![Effect::Redraw];
+                }
+                v.clip = next;
+            }
             Item::Quick => v.quick = up,
             Item::Preview => v.preview = step(PREVIEW_STEPS, v.preview, up),
             Item::History => v.history = step(HISTORY_STEPS, v.history as f32, up) as usize,
@@ -491,6 +548,22 @@ impl Form {
                 self.hover = hover;
                 vec![Effect::Redraw]
             }
+            Input::Press(p) if self.asking.is_some() => {
+                let Some((_, yes, _)) = self.ask_layout() else {
+                    return vec![];
+                };
+                // "Turn on", or anything else: no.
+                self.answer(yes.contains(p))
+            }
+            Input::Key(Key::Enter | Key::Char(' ')) if self.asking.is_some() => {
+                self.answer(self.ask_yes)
+            }
+            Input::Key(Key::Left | Key::Right | Key::Up | Key::Down) if self.asking.is_some() => {
+                self.ask_yes = !self.ask_yes;
+                vec![Effect::Redraw]
+            }
+            Input::Key(Key::Escape) if self.asking.is_some() => self.answer(false),
+            Input::Key(_) if self.asking.is_some() => vec![],
             Input::Press(p) => {
                 let mut out = vec![];
                 if self.recording {
@@ -566,6 +639,46 @@ impl Form {
 
     /// Draws the misted screen and the panel on it. `pixmap` and `backdrop`
     /// are the size of the screen.
+    /// The question asked before GIFs are turned on, over the panel.
+    fn draw_question(&self, pixmap: &mut Pixmap, backdrop: &Backdrop) {
+        let Some((at, yes, cancel)) = self.ask_layout() else {
+            return;
+        };
+        let px = |v: f32| self.px(v);
+        glass_panel(pixmap, backdrop.glass(), at, px(12.0), self.scale);
+        if let Some(path) = rounded_rect(at, px(12.0)) {
+            fill_path(pixmap, &path, crate::theme::INK, 0.55);
+        }
+        let size = px(13.0);
+        for (i, line) in ASK_LINES.iter().enumerate() {
+            self.fonts.draw(
+                pixmap,
+                Face::Ui,
+                line,
+                size,
+                Point::new(at.x + px(20.0), at.y + px(18.0) + i as f32 * px(20.0)),
+                PAPER,
+            );
+        }
+        for (rect, label, focused) in [
+            (yes, "Turn on", self.ask_yes),
+            (cancel, "Cancel", !self.ask_yes),
+        ] {
+            if let Some(path) = rounded_rect(rect, px(6.0)) {
+                fill_path(pixmap, &path, WHITE, if focused { 0.22 } else { 0.08 });
+            }
+            let (tw, th) = self.fonts.measure(Face::Ui, label, size);
+            self.fonts.draw(
+                pixmap,
+                Face::Ui,
+                label,
+                size,
+                Point::new(rect.x + (rect.w - tw) / 2.0, rect.y + (rect.h - th) / 2.0),
+                PAPER,
+            );
+        }
+    }
+
     pub fn draw(&self, pixmap: &mut Pixmap, backdrop: &Backdrop) {
         backdrop.paint(pixmap, 1.0);
         let layout = self.layout();
@@ -767,6 +880,7 @@ impl Form {
             ),
             MUTED,
         );
+        self.draw_question(pixmap, backdrop);
     }
 }
 
@@ -1092,5 +1206,61 @@ mod tests {
         let (x, y) = (row.control.x as u32 + 6, row.control.center().y as u32);
         let i = ((y * 1280 + x) * 4) as usize;
         assert_eq!(pixmap.data()[i..i + 3], ACCENT);
+    }
+
+    fn gifs_off() -> Form {
+        let mut f = form();
+        f.values.clip = 0.0;
+        f
+    }
+
+    #[test]
+    fn turning_gifs_on_asks_first() {
+        let mut f = gifs_off();
+        assert_eq!(click(&mut f, Item::Clip, Part::Plus), [Effect::Redraw]);
+        assert_eq!(f.values.clip, 0.0, "not yet");
+        let (_, yes, _) = f.ask_layout().expect("a question");
+        assert_eq!(
+            f.handle(Input::Press(yes.center())),
+            [Effect::Changed, Effect::Redraw]
+        );
+        assert_eq!(f.values.clip, 2.0);
+        assert!(f.ask_layout().is_none());
+    }
+
+    #[test]
+    fn saying_no_leaves_gifs_off() {
+        let mut f = gifs_off();
+        click(&mut f, Item::Clip, Part::Plus);
+        let (_, _, no) = f.ask_layout().unwrap();
+        assert_eq!(f.handle(Input::Press(no.center())), [Effect::Redraw]);
+        assert_eq!(f.values.clip, 0.0);
+        // Esc says no as well.
+        click(&mut f, Item::Clip, Part::Plus);
+        assert_eq!(f.handle(Input::Key(Key::Escape)), [Effect::Redraw]);
+        assert_eq!(f.values.clip, 0.0);
+        // Enter presses the button with focus, which starts on Cancel: an
+        // Enter held down to step the length never says yes by itself.
+        click(&mut f, Item::Clip, Part::Plus);
+        assert_eq!(f.handle(Input::Key(Key::Enter)), [Effect::Redraw]);
+        assert_eq!(f.values.clip, 0.0);
+        // The arrows move focus to "Turn on".
+        click(&mut f, Item::Clip, Part::Plus);
+        assert_eq!(f.handle(Input::Key(Key::Left)), [Effect::Redraw]);
+        assert_eq!(
+            f.handle(Input::Key(Key::Enter)),
+            [Effect::Changed, Effect::Redraw]
+        );
+        assert_eq!(f.values.clip, 2.0);
+    }
+
+    #[test]
+    fn a_longer_gif_once_on_does_not_ask() {
+        let mut f = form(); // 10 s
+        assert_eq!(
+            click(&mut f, Item::Clip, Part::Minus),
+            [Effect::Changed, Effect::Redraw]
+        );
+        assert!(f.ask_layout().is_none());
     }
 }

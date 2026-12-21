@@ -219,7 +219,7 @@ impl Renderer {
         }
 
         for item in s.doc().items().iter().chain(s.draft()) {
-            draw_annotation(pixmap, item, Point::default(), screen, s.fonts());
+            draw_annotation(pixmap, item, Point::default(), s.fonts());
         }
         if let Some(edit) = s.text_edit() {
             draw_text_edit(pixmap, s, &edit.text, edit.at);
@@ -255,7 +255,9 @@ impl Renderer {
             size_label(pixmap, glass, s.fonts(), sel, screen.bounds(), avoid, scale);
             if let Some(layout) = strip {
                 draw_strip(pixmap, glass, s, &layout);
-                if let Some(item) = s.strip_hover() {
+                if let Some(panel) = s.panel() {
+                    colour_panel(pixmap, glass, s, &panel, scale);
+                } else if let Some(item) = s.strip_hover() {
                     strip_tooltip(pixmap, glass, s, &layout, item);
                 }
             }
@@ -290,9 +292,145 @@ impl Renderer {
             let rect = pill_rect(s.fonts(), text, monitor, scale);
             pill(pixmap, glass, s.fonts(), text, rect, scale);
         }
+        if s.picking() {
+            eyedropper_preview(pixmap, s, scale);
+        }
         if s.help() {
             help_panel(pixmap, glass, s.fonts(), monitor, scale);
         }
+    }
+}
+
+/// The colour panel: the inks and the custom one, the eyedropper, the hex
+/// code and the outline / filled switch.
+fn colour_panel(
+    pixmap: &mut Pixmap,
+    glass: &Pixmap,
+    s: &Session,
+    panel: &crate::colours::PanelLayout,
+    scale: f32,
+) {
+    glass_panel(pixmap, glass, panel.rect, 10.0 * scale, scale);
+    if let Some(path) = rounded_rect(panel.rect, 10.0 * scale) {
+        fill_path(pixmap, &path, INK, 0.45);
+    }
+    let t = scale.round().max(1.0);
+    for (i, r) in panel.swatches.iter().enumerate() {
+        let ink = if i < theme::PALETTE.len() {
+            theme::PALETTE[i]
+        } else {
+            s.custom()
+        };
+        if let Some(path) = rounded_rect(*r, 4.0 * scale) {
+            fill_path(pixmap, &path, ink, 1.0);
+        }
+        if i == s.color() as usize {
+            if let Some(ring) = rounded_rect(r.inflate(2.0 * t), 6.0 * scale) {
+                stroke_path(
+                    pixmap,
+                    &ring,
+                    WHITE,
+                    0.9,
+                    1.5 * t,
+                    LineCap::Round,
+                    LineJoin::Round,
+                );
+            }
+        }
+    }
+    // The eyedropper: a drop over a short stem.
+    let e = panel.eyedropper;
+    let c = e.center();
+    if let Some(drop) = PathBuilder::from_circle(c.x, c.y - 2.0 * scale, 4.5 * scale) {
+        stroke_path(
+            pixmap,
+            &drop,
+            PAPER,
+            1.0,
+            1.5 * t,
+            LineCap::Round,
+            LineJoin::Round,
+        );
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(c.x, c.y + 2.5 * scale);
+    pb.line_to(c.x, c.y + 8.0 * scale);
+    if let Some(stem) = pb.finish() {
+        stroke_path(
+            pixmap,
+            &stem,
+            PAPER,
+            1.0,
+            1.5 * t,
+            LineCap::Round,
+            LineJoin::Round,
+        );
+    }
+    // The hex field.
+    let px = (12.0 * scale).round();
+    let field = panel.hex;
+    let typing = s.hex_typed();
+    if let Some(path) = rounded_rect(field, 4.0 * scale) {
+        fill_path(
+            pixmap,
+            &path,
+            WHITE,
+            if typing.is_some() { 0.16 } else { 0.08 },
+        );
+    }
+    let text = match typing {
+        Some(code) => format!("#{}_", code.to_uppercase()),
+        None => crate::colours::hex(s.ink()),
+    };
+    let (_, th) = s.fonts().measure(Face::Mono, &text, px);
+    s.fonts().draw(
+        pixmap,
+        Face::Mono,
+        &text,
+        px,
+        Point::new(field.x + 8.0 * scale, field.y + (field.h - th) / 2.0),
+        PAPER,
+    );
+    // Outline / Filled.
+    for (rect, label, on) in [
+        (panel.outline, "Outline", !s.filled()),
+        (panel.filled, "Filled", s.filled()),
+    ] {
+        if on {
+            if let Some(path) = rounded_rect(rect, 4.0 * scale) {
+                fill_path(pixmap, &path, WHITE, 0.18);
+            }
+        }
+        let (tw, th) = s.fonts().measure(Face::Mono, label, px);
+        s.fonts().draw(
+            pixmap,
+            Face::Mono,
+            label,
+            px,
+            Point::new(rect.x + (rect.w - tw) / 2.0, rect.y + (rect.h - th) / 2.0),
+            if on { PAPER } else { FAINT },
+        );
+    }
+}
+
+/// While the eyedropper is armed: the colour under the pointer, beside it.
+fn eyedropper_preview(pixmap: &mut Pixmap, s: &Session, scale: f32) {
+    let p = s.pointer();
+    let c = s.screen().pixel(p.x as i32, p.y as i32);
+    let size = (22.0 * scale).round();
+    let r = Rect::new(p.x + 14.0 * scale, p.y + 14.0 * scale, size, size);
+    if let Some(path) = rounded_rect(r, 5.0 * scale) {
+        fill_path(pixmap, &path, [c[0], c[1], c[2]], 1.0);
+        let t = scale.round().max(1.0);
+        stroke_path(
+            pixmap,
+            &path,
+            WHITE,
+            0.9,
+            1.5 * t,
+            LineCap::Round,
+            LineJoin::Round,
+        );
     }
 }
 
@@ -320,9 +458,12 @@ const KEYS: [&[(&str, &str)]; 2] = [
     &[
         ("V", "select and move"),
         ("A L R E", "arrow, line, box, ellipse"),
+        ("R R  E E", "filled box, ellipse"),
         ("D H T N", "pen, marker, text, step"),
         ("B O Q", "blur, focus, measure"),
-        ("1-6", "ink"),
+        ("1-7", "ink, 7 is your own"),
+        ("I", "pick a colour from the picture"),
+        ("#", "type a colour"),
         ("[ ]", "stroke width"),
         ("Ctrl+Z Y", "undo, redo"),
         ("Del", "delete a drawing"),
@@ -339,15 +480,46 @@ const KEYS: [&[(&str, &str)]; 2] = [
 ];
 
 /// The list of keys, on glass in the middle of the monitor.
+/// Widths of the key list's columns: for each, where its descriptions start
+/// and how wide it is, measured from its longest key and description.
+struct HelpLayout {
+    key_w: [f32; 2],
+    column: [f32; 2],
+}
+
+fn help_layout(fonts: &Fonts, scale: f32) -> HelpLayout {
+    let px = (12.0 * scale).round();
+    let gap = (12.0 * scale).round();
+    let widest = |texts: &mut dyn Iterator<Item = &str>| {
+        texts
+            .map(|t| fonts.measure(Face::Mono, t, px).0)
+            .fold(0.0f32, f32::max)
+    };
+    let mut layout = HelpLayout {
+        key_w: [0.0; 2],
+        column: [0.0; 2],
+    };
+    for (c, entries) in KEYS.iter().enumerate() {
+        let keys = widest(&mut entries.iter().map(|(k, _)| *k));
+        let whats = widest(&mut entries.iter().map(|(_, w)| *w));
+        layout.key_w[c] = (keys + gap).max((96.0 * scale).round()).ceil();
+        // A wider gap between the columns than inside one.
+        layout.column[c] = (layout.key_w[c] + whats + 2.0 * gap).ceil();
+    }
+    layout
+}
+
 fn help_panel(pixmap: &mut Pixmap, glass: &Pixmap, fonts: &Fonts, monitor: Rect, scale: f32) {
     let px = (12.0 * scale).round();
     let row = (23.0 * scale).round();
     let pad = (22.0 * scale).round();
-    let key_w = (112.0 * scale).round();
-    let column = (310.0 * scale).round();
+    let layout = help_layout(fonts, scale);
     let title = (34.0 * scale).round();
     let rows = KEYS.iter().map(|c| c.len()).max().unwrap_or(0) as f32;
-    let (w, h) = (2.0 * pad + 2.0 * column, 2.0 * pad + title + rows * row);
+    let (w, h) = (
+        2.0 * pad + layout.column[0] + layout.column[1],
+        2.0 * pad + title + rows * row,
+    );
     let rect = Rect::new(
         (monitor.x + (monitor.w - w) / 2.0).round(),
         (monitor.y + (monitor.h - h) / 2.0).round(),
@@ -388,7 +560,8 @@ fn help_panel(pixmap: &mut Pixmap, glass: &Pixmap, fonts: &Fonts, monitor: Rect,
     );
     fill_rect(pixmap, rule, WHITE, 0.16);
     for (c, entries) in KEYS.iter().enumerate() {
-        let x = rect.x + pad + c as f32 * column;
+        let x = rect.x + pad + if c == 0 { 0.0 } else { layout.column[0] };
+        let key_w = layout.key_w[c];
         for (i, (key, what)) in entries.iter().enumerate() {
             let y = top + title + i as f32 * row;
             fonts.draw(pixmap, Face::Mono, key, px, Point::new(x, y), PAPER);
@@ -1206,10 +1379,29 @@ fn draw_strip(pixmap: &mut Pixmap, glass: &Pixmap, s: &Session, layout: &StripLa
                 fill_path(pixmap, &ring, WHITE, 0.85);
             }
             if let Some(dot) = PathBuilder::from_circle(c.x, c.y, 7.0 * scale - 1.5 * t) {
-                fill_path(pixmap, &dot, theme::ink(s.color()), 1.0);
+                fill_path(pixmap, &dot, s.ink(), 1.0);
             }
         } else {
             glyph::draw(pixmap, *item, origin, glyph_size, fg);
+            // Filled boxes and ellipses: the icon is filled too.
+            if s.filled() {
+                let k = glyph_size / glyph::GRID;
+                let at = |x: f32, y: f32, w: f32, h: f32| {
+                    tiny_skia::Rect::from_xywh(origin.x + x * k, origin.y + y * k, w * k, h * k)
+                };
+                let shape = match item {
+                    StripItem::Tool(crate::session::Tool::Rect) => {
+                        at(2.5, 4.0, 11.0, 8.0).map(PathBuilder::from_rect)
+                    }
+                    StripItem::Tool(crate::session::Tool::Ellipse) => {
+                        at(2.0, 3.5, 12.0, 9.0).and_then(PathBuilder::from_oval)
+                    }
+                    _ => None,
+                };
+                if let Some(path) = shape {
+                    fill_path(pixmap, &path, fg, 1.0);
+                }
+            }
         }
 
         let hint = match item {
@@ -1241,7 +1433,7 @@ fn draw_strip(pixmap: &mut Pixmap, glass: &Pixmap, s: &Session, layout: &StripLa
 fn draw_text_edit(pixmap: &mut Pixmap, s: &Session, text: &str, at: Point) {
     let fonts = s.fonts();
     let size = s.text_size();
-    fonts.draw(pixmap, Face::Ui, text, size, at, theme::ink(s.color()));
+    fonts.draw(pixmap, Face::Ui, text, size, at, s.ink());
     let line_h = fonts.line_height(Face::Ui, size);
     let last = text.rsplit('\n').next().unwrap_or("");
     let (w, _) = fonts.measure(Face::Ui, last, size);
@@ -1520,6 +1712,27 @@ mod tests {
             Rect::new(5000.0, 5000.0, 100.0, 100.0),
             1.0,
         );
+    }
+
+    #[test]
+    fn help_columns_leave_room_for_their_longest_text() {
+        let fonts = Fonts::empty();
+        for scale in [1.0f32, 1.5, 2.0] {
+            let layout = help_layout(&fonts, scale);
+            let px = (12.0 * scale).round();
+            let gap = (12.0 * scale).round();
+            for (c, entries) in KEYS.iter().enumerate() {
+                for (key, what) in entries.iter() {
+                    let (kw, _) = fonts.measure(Face::Mono, key, px);
+                    let (ww, _) = fonts.measure(Face::Mono, what, px);
+                    assert!(kw + gap <= layout.key_w[c], "{key} at {scale}");
+                    assert!(
+                        layout.key_w[c] + ww + gap <= layout.column[c],
+                        "{what} at {scale}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

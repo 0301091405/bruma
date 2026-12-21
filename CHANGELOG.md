@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.9.0 - 2026-12-21
+
+- Much less work in the background. The rewind recorder reads back only the
+  parts of the screen that changed, builds each picture from the last one,
+  and sleeps until something is due instead of waking ten times a second. A
+  blinking caret no longer keeps it at its busy pace. On a busy desktop it
+  went from about 15% of one core to under 2%, and from 460 MB to 150 MB.
+- GIFs are off until turned on in Settings. Keeping the screen 30 times a
+  second costs processor time while anything moves, so the panel asks
+  before it turns them on. Anyone who saved settings before keeps their GIF
+  length.
+- Recorded changes older than the GIF length are let go even when the
+  screen stays still, and a closed card lets go of the capture it held.
+- Snap knows the parts of applications: buttons, menu items, tabs, list
+  rows, pictures, panels. It asks Windows what is under the cursor and
+  checks the answer against the frozen picture, so only what is on screen
+  is offered. The outline appears at once from the pixels and settles on
+  the part a moment later; `Tab` steps out through what holds it. Web
+  browsers are left to the pixels for now. Open menus and tooltips are too.
+- From the pixels alone, where Windows knows nothing (games, photos,
+  videos, remote desktops), snap now follows gradients, stops at shadows,
+  and finds boxes inside boxes.
+- While dragging a selection, its edges prefer the edges of parts found so
+  far.
+- `bruma elements X Y` lists what Windows reports at a point of the screen.
+- Filled boxes and ellipses: press `R` (or `E`) again. Nothing beneath a
+  filled box shows, in the picture or in the saved file.
+- Any colour: click the ink on the strip for the colour panel, press `I` to
+  take a colour from the picture, or type `#` and its code. `7` is the
+  colour you picked last.
+- A saved file keeps the capture so it can be edited again. It used to keep
+  it whole, so what a blur or the private text mask hid could be taken back
+  out of the file. Now what they hide is gone from the file too; those
+  drawings can no longer be removed when the file is edited again.
+- The list of keys (`F1`) no longer runs one column into the other.
+- The tray icon no longer piles up: each start replaces the icon a copy that
+  stopped without closing left behind, and leftover icons are cleared.
+
 ## 0.8.0 - 2026-11-28
 
 - Web addresses and QR codes on the frozen screen get a light underline.

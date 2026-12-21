@@ -18,9 +18,9 @@ use bruma_core::clip::Area;
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
@@ -136,6 +136,10 @@ pub struct Duplicator {
     /// What changed in the last [`Duplicator::refresh`], in the picture's
     /// coordinates.
     dirty: Vec<Area>,
+    /// What changed since [`Duplicator::take_changes`] was last called.
+    since_look: Vec<Area>,
+    /// Tells this duplicator from any made before or after it.
+    id: u64,
 }
 
 impl Duplicator {
@@ -264,6 +268,11 @@ impl Duplicator {
             size,
             pixels: vec![0u8; size.0 as usize * size.1 as usize * 4],
             dirty: Vec::new(),
+            since_look: Vec::new(),
+            id: {
+                static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+            },
         })
     }
 
@@ -341,18 +350,38 @@ impl Duplicator {
                 let copied = if info.LastPresentTime == 0 && output.seen {
                     Ok(false)
                 } else {
-                    let areas = if output.seen && output.turn == Some(0) {
+                    let reported = if output.seen && output.turn == Some(0) {
                         output.changed(&info)
                     } else {
                         None
+                    };
+                    let parts = reported
+                        .as_deref()
+                        .is_some_and(|areas| copies_parts(areas, output.size));
+                    let areas = reported
+                        .unwrap_or_else(|| vec![Area::new(0, 0, output.size.0, output.size.1)]);
+                    let copied = output.copy(resource, &mut self.pixels, stride, &areas, parts);
+                    let on_desktop = areas
+                        .iter()
+                        .map(|a| Area::new(a.x + output.at.0, a.y + output.at.1, a.w, a.h));
+                    self.dirty.extend(on_desktop.clone());
+                    self.since_look.extend(on_desktop);
+                    // Past a few dozen pieces, the box around them all: it
+                    // holds every change, and is usually still small.
+                    if self.since_look.len() > 64 {
+                        let all = self.since_look.iter().fold(None::<Area>, |all, a| {
+                            Some(match all {
+                                None => *a,
+                                Some(b) => {
+                                    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+                                    let right = (a.x + a.w).max(b.x + b.w);
+                                    let bottom = (a.y + a.h).max(b.y + b.h);
+                                    Area::new(x, y, right - x, bottom - y)
+                                }
+                            })
+                        });
+                        self.since_look = all.into_iter().collect();
                     }
-                    .unwrap_or_else(|| vec![Area::new(0, 0, output.size.0, output.size.1)]);
-                    let copied = output.copy(resource, &mut self.pixels, stride, &areas);
-                    self.dirty.extend(
-                        areas
-                            .iter()
-                            .map(|a| Area::new(a.x + output.at.0, a.y + output.at.1, a.w, a.h)),
-                    );
                     copied.map(|()| true)
                 };
                 let _ = output.duplication.ReleaseFrame();
@@ -361,6 +390,17 @@ impl Duplicator {
             output.seen = true;
         }
         Ok(changed)
+    }
+
+    /// This duplicator, told from any other.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Everything that changed in the picture since the last call: the only
+    /// parts where it can differ from what it was then.
+    pub fn take_changes(&mut self) -> Vec<Area> {
+        std::mem::take(&mut self.since_look)
     }
 
     /// What changed in the last [`Duplicator::refresh`].
@@ -377,6 +417,16 @@ impl Duplicator {
             origin: self.origin,
         }
     }
+}
+
+/// Whether to read back from the graphics card only the parts `areas` of a
+/// monitor of `size` that changed, one by one, rather than the whole
+/// monitor in one copy: when they are few and together small. A caret or a
+/// video then costs its own size, not the whole screen's.
+fn copies_parts(areas: &[Area], size: (usize, usize)) -> bool {
+    const MOST_PIECES: usize = 16;
+    let total: usize = areas.iter().map(|a| a.w * a.h).sum();
+    areas.len() <= MOST_PIECES && total * 2 < size.0 * size.1
 }
 
 impl Output {
@@ -431,16 +481,45 @@ impl Output {
     /// whole desktop, whose rows are `stride` bytes long. A monitor turned on
     /// its side is copied whole, turned; the first time, which way is found
     /// by comparing with what GDI reads, and `Err` when that cannot be told.
+    /// With `parts`, only `areas` are read back from the graphics card (the
+    /// rest of the staging texture is then out of date, and never read).
     unsafe fn copy(
         &mut self,
         resource: Option<IDXGIResource>,
         pixels: &mut [u8],
         stride: usize,
         areas: &[Area],
+        parts: bool,
     ) -> Result<(), ()> {
         unsafe {
             let texture: ID3D11Texture2D = resource.ok_or(())?.cast().map_err(|_| ())?;
-            self.context.CopyResource(&self.staging, &texture);
+            if parts {
+                if areas.is_empty() {
+                    return Ok(());
+                }
+                for a in areas {
+                    let area = D3D11_BOX {
+                        left: a.x as u32,
+                        top: a.y as u32,
+                        front: 0,
+                        right: (a.x + a.w) as u32,
+                        bottom: (a.y + a.h) as u32,
+                        back: 1,
+                    };
+                    self.context.CopySubresourceRegion(
+                        &self.staging,
+                        0,
+                        a.x as u32,
+                        a.y as u32,
+                        0,
+                        &texture,
+                        0,
+                        Some(&area),
+                    );
+                }
+            } else {
+                self.context.CopyResource(&self.staging, &texture);
+            }
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -681,5 +760,25 @@ mod tests {
         let (texture, size) = handed_over(&second, w, h, 3);
         let found = find_turn(&texture, size.0 * 4, size, &whole, wide * 4, (120, 0, w, h));
         assert_eq!(found, Some(3));
+    }
+
+    #[test]
+    fn only_a_few_small_changes_are_read_back_on_their_own() {
+        let size = (1920, 1080);
+        let caret = [Area::new(500, 300, 2, 18)];
+        assert!(copies_parts(&caret, size), "a caret: just it");
+        let video = [Area::new(60, 60, 640, 360)];
+        assert!(copies_parts(&video, size), "a small video: just it");
+        let most = [Area::new(0, 0, 1920, 600)];
+        assert!(
+            !copies_parts(&most, size),
+            "over half the screen: all of it"
+        );
+        let many: Vec<Area> = (0..17).map(|i| Area::new(i * 10, 0, 5, 5)).collect();
+        assert!(
+            !copies_parts(&many, size),
+            "many pieces: all of it in one go"
+        );
+        assert!(copies_parts(&[], size), "nothing changed: nothing to read");
     }
 }

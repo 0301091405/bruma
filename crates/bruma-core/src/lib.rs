@@ -6,10 +6,12 @@
 pub mod backdrop;
 pub mod blur;
 pub mod clip;
+pub mod colours;
 pub mod compare;
 pub mod diff;
 pub mod doc;
 pub mod draw;
+pub mod elements;
 pub mod export;
 pub mod geom;
 pub mod glyph;

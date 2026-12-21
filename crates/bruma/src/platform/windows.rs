@@ -394,6 +394,83 @@ pub fn set_thread_priority(thread: &impl std::os::windows::io::AsRawHandle, leve
 }
 
 /// Lets everything else go first: for a thread whose work can wait.
+/// A sleeping thread's alarm: a precise timer for when it must wake by
+/// itself, and a bell another thread rings to wake it at once. Waiting costs
+/// nothing; the thread wakes only when one of the two goes off.
+pub struct Alarm {
+    bell: HANDLE,
+    /// A high-resolution timer (Windows 10 1803 and later); without one the
+    /// wait falls back to the system's coarse clock.
+    timer: Option<HANDLE>,
+}
+
+// The handles are kernel objects, usable from any thread.
+unsafe impl Send for Alarm {}
+unsafe impl Sync for Alarm {}
+
+impl Alarm {
+    pub fn new() -> Self {
+        use windows::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        unsafe {
+            let bell = CreateEventW(None, false, false, None).unwrap_or_default();
+            let timer = CreateWaitableTimerExW(
+                None,
+                windows::core::PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok();
+            Self { bell, timer }
+        }
+    }
+
+    /// Wakes the waiting thread now.
+    pub fn ring(&self) {
+        unsafe {
+            let _ = SetEvent(self.bell);
+        }
+    }
+
+    /// Sleeps until `until` (with `None`, until rung). `true` when it was
+    /// rung rather than woken by its time.
+    pub fn wait(&self, until: Option<std::time::Instant>) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{SetWaitableTimer, WaitForMultipleObjects};
+        unsafe {
+            let Some(at) = until else {
+                return WaitForSingleObject(self.bell, INFINITE) == WAIT_OBJECT_0;
+            };
+            let left = at.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return WaitForSingleObject(self.bell, 0) == WAIT_OBJECT_0;
+            }
+            if let Some(timer) = self.timer {
+                // Relative, in units of 100 ns.
+                let due = -((left.as_nanos() / 100).max(1) as i64);
+                if SetWaitableTimer(timer, &due, 0, None, None, false).is_ok() {
+                    return WaitForMultipleObjects(&[self.bell, timer], false, INFINITE)
+                        == WAIT_OBJECT_0;
+                }
+            }
+            let ms = left.as_millis().clamp(1, u32::MAX as u128 - 1) as u32;
+            WaitForSingleObject(self.bell, ms) == WAIT_OBJECT_0
+        }
+    }
+}
+
+impl Drop for Alarm {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.bell);
+            if let Some(timer) = self.timer {
+                let _ = CloseHandle(timer);
+            }
+        }
+    }
+}
+
 pub fn run_this_thread_in_the_background() {
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -449,7 +526,7 @@ pub fn attention() -> Attention {
 
 /// Whether the window in front covers the whole of its monitor and is not
 /// the desktop or the taskbar.
-fn front_covers_its_monitor() -> bool {
+pub(crate) fn front_covers_its_monitor() -> bool {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
@@ -508,6 +585,11 @@ fn front_covers_its_monitor() -> bool {
 struct WindowScan {
     own_pid: u32,
     rects: Vec<Rect>,
+    /// The handle of each window in `rects`.
+    handles: Vec<isize>,
+    /// Small windows in front that are not in `rects`: menus, tooltips,
+    /// Bruma's own pins.
+    covers: Vec<Rect>,
     /// Parts of the front-most windows, each with its window.
     panes: Vec<(Rect, Rect)>,
 }
@@ -551,6 +633,46 @@ unsafe extern "system" fn scan_pane(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
 }
 
+/// Keeps a small window that is not one to select (a menu, a tooltip, a
+/// pinned capture) when nothing seen so far lies in front of it. Large ones
+/// (overlays drawn over the whole screen by other programs) are left out.
+fn note_cover(scan: &mut WindowScan, hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return;
+        }
+        let rect = Rect::new(
+            r.left as f32,
+            r.top as f32,
+            (r.right - r.left) as f32,
+            (r.bottom - r.top) as f32,
+        );
+        if rect.w < 8.0 || rect.h < 8.0 {
+            return;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let m = info.rcMonitor;
+            let area = ((m.right - m.left) * (m.bottom - m.top)) as f32;
+            if rect.w * rect.h >= area * 0.5 {
+                return;
+            }
+        }
+        let behind = scan.rects.iter().any(|w| !w.intersect(&rect).is_empty());
+        if !behind {
+            scan.covers.push(rect);
+        }
+    }
+}
+
 unsafe extern "system" fn scan_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     unsafe {
         let scan = &mut *(lparam.0 as *mut WindowScan);
@@ -568,11 +690,13 @@ unsafe extern "system" fn scan_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
             return true.into();
         }
         if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
+            note_cover(scan, hwnd);
             return true.into();
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == scan.own_pid {
+            note_cover(scan, hwnd);
             return true.into();
         }
         let mut class = [0u16; 64];
@@ -596,6 +720,7 @@ unsafe extern "system" fn scan_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if w >= 8 && h >= 8 {
             let owner = Rect::new(rect.left as f32, rect.top as f32, w as f32, h as f32);
             scan.rects.push(owner);
+            scan.handles.push(hwnd.0 as isize);
             if scan.rects.len() <= PANE_WINDOWS {
                 let mut panes = PaneScan {
                     owner,
@@ -612,12 +737,26 @@ unsafe extern "system" fn scan_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
 }
 
-/// Visible top-level windows in desktop coordinates, front-most first, and
-/// the larger parts of the front ones, each with its window.
-pub fn windows_and_panes() -> (Vec<Rect>, Vec<(Rect, Rect)>) {
+/// What is on the desktop, in desktop coordinates.
+pub struct Desktop {
+    /// Visible top-level windows, front-most first.
+    pub windows: Vec<Rect>,
+    /// The larger parts of the front ones, each with its window.
+    pub panes: Vec<(Rect, Rect)>,
+    /// The handle of each window in `windows`.
+    pub handles: Vec<isize>,
+    /// Small windows in front that are not windows to select: menus,
+    /// tooltips, Bruma's own pins.
+    pub covers: Vec<Rect>,
+}
+
+/// The windows on the desktop now (see [`Desktop`]).
+pub fn windows_and_panes() -> Desktop {
     let mut scan = WindowScan {
         own_pid: unsafe { GetCurrentProcessId() },
         rects: Vec::new(),
+        handles: Vec::new(),
+        covers: Vec::new(),
         panes: Vec::new(),
     };
     unsafe {
@@ -626,7 +765,12 @@ pub fn windows_and_panes() -> (Vec<Rect>, Vec<(Rect, Rect)>) {
             LPARAM(&mut scan as *mut WindowScan as isize),
         );
     }
-    (scan.rects, scan.panes)
+    Desktop {
+        windows: scan.rects,
+        panes: scan.panes,
+        handles: scan.handles,
+        covers: scan.covers,
+    }
 }
 
 /// The mouse cursor in desktop coordinates.
@@ -1517,12 +1661,24 @@ fn poll_watched_key(down: &mut bool) {
 /// at the one key and passes everything else straight on; its thread does
 /// nothing else and goes ahead of other work, so typing never waits for it.
 /// `false` when the hook could not be set.
+/// Whether the keyboard thread needs its twice-a-second look: to put the
+/// hook on and off as games come and go (`hook_always` off), or to notice a
+/// program run as administrator in front (`watch_front`, Bruma not being
+/// one). Otherwise it sleeps until a key or a message comes.
+fn keys_need_a_look(hook_always: bool, watch_front: bool) -> bool {
+    !hook_always || watch_front
+}
+
+/// The keyboard thread, told to think again about its look (see
+/// [`keep_keyboard_hook`]).
+static KEYS_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub fn watch_for_hotkey(on_press: impl Fn() + Send + Sync + 'static) -> bool {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, HHOOK, KillTimer, MSG, SetTimer, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_TIMER,
+        DispatchMessageW, GetMessageW, HHOOK, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, SetTimer,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_TIMER,
     };
     if ON_WATCHED.set(Box::new(on_press)).is_err() {
         return true;
@@ -1544,20 +1700,55 @@ pub fn watch_for_hotkey(on_press: impl Fn() + Send + Sync + 'static) -> bool {
                     return;
                 }
             };
+            // This thread's message queue, so that it can be told things,
+            // and its id for the telling.
+            let mut message = MSG::default();
+            unsafe {
+                let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+            }
+            KEYS_THREAD.store(
+                unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let _ = told.send(true);
             // Twice a second: is the hook needed (a game in front, or
             // Windows wanting PrintScreen), and is a program run as
             // administrator in front? While one is, the key is looked at
             // every 15 ms. Run as administrator itself, Bruma sees every
-            // key anyway.
+            // key anyway; with the hook on for good as well, there is
+            // nothing to look at, and the thread sleeps until a key comes.
             let watch_front = !is_elevated(unsafe { GetCurrentProcessId() });
-            let slow = unsafe { SetTimer(None, 0, 500, None) };
+            let look = || {
+                keys_need_a_look(
+                    HOOK_ALWAYS.load(std::sync::atomic::Ordering::Relaxed),
+                    watch_front,
+                )
+            };
+            let mut slow = if look() {
+                unsafe { SetTimer(None, 0, 500, None) }
+            } else {
+                0
+            };
             let mut fast = 0usize;
             let mut front = (0u32, false);
             let mut down = false;
-            let mut message = MSG::default();
             unsafe {
                 while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                    if message.message == WM_APP && message.hwnd.is_invalid() {
+                        // The hook's setting changed: look twice a second or not.
+                        let needed = look();
+                        if needed && slow == 0 {
+                            slow = SetTimer(None, 0, 500, None);
+                        } else if !needed && slow != 0 {
+                            let _ = KillTimer(None, slow);
+                            slow = 0;
+                        }
+                        if HOOK_ALWAYS.load(std::sync::atomic::Ordering::Relaxed) && hook.is_none()
+                        {
+                            hook = hook_up().ok();
+                        }
+                        continue;
+                    }
                     if message.message == WM_TIMER && message.hwnd.is_invalid() {
                         if message.wParam.0 == slow {
                             let needed = HOOK_ALWAYS.load(std::sync::atomic::Ordering::Relaxed)
@@ -1599,7 +1790,19 @@ static HOOK_ALWAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 /// See [`HOOK_ALWAYS`].
 pub fn keep_keyboard_hook(always: bool) {
-    HOOK_ALWAYS.store(always, std::sync::atomic::Ordering::Relaxed);
+    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
+    let before = HOOK_ALWAYS.swap(always, std::sync::atomic::Ordering::Relaxed);
+    let thread = KEYS_THREAD.load(std::sync::atomic::Ordering::Relaxed);
+    if before != always && thread != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(
+                thread,
+                WM_APP,
+                windows::Win32::Foundation::WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
 }
 
 /// Sets the key the hook watches for: a virtual-key code and `MOD_*` bits;
@@ -2153,6 +2356,74 @@ const TRAY_GUID: windows::core::GUID =
 /// simpler way of reporting clicks. An icon of an earlier Bruma still there
 /// is taken away first. Windows ties the lasting name to the program's path,
 /// so a copy run from somewhere else falls back to an icon without it.
+/// The lasting identifier of the tray icon for the copy of Bruma at `exe`.
+/// Windows ties an identifier to the first program path that used it; one
+/// made from the path itself always belongs to the copy running, so a new
+/// start replaces the icon of one that ended without taking it away.
+fn tray_guid(exe: &str) -> windows::core::GUID {
+    // Two FNV-1a hashes of the lower-cased path make 128 bits.
+    let mut a: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut b: u64 = 0x6c62_272e_07bb_0142;
+    for unit in "bruma tray "
+        .encode_utf16()
+        .chain(exe.to_lowercase().encode_utf16())
+    {
+        for byte in unit.to_le_bytes() {
+            a = (a ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            b = (b ^ byte as u64)
+                .wrapping_mul(0x0000_0100_0000_01b3)
+                .rotate_left(5);
+        }
+    }
+    let data3 = ((a >> 16) as u16 & 0x0fff) | 0x5000;
+    let mut data4 = b.to_be_bytes();
+    data4[0] = (data4[0] & 0x3f) | 0x80;
+    windows::core::GUID::from_values((a >> 32) as u32, a as u16, data3, data4)
+}
+
+/// Makes the notification area drop the icons of programs that have ended
+/// without taking them away, the way it does when the pointer passes over
+/// them: one pass of pointer moves over its icons, sent to it alone.
+fn sweep_dead_tray_icons() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, FindWindowW, GetClientRect, PostMessageW, WM_MOUSEMOVE,
+    };
+    unsafe {
+        let mut bars = Vec::new();
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            let bar = FindWindowExW(Some(tray), None, w!("TrayNotifyWnd"), None)
+                .and_then(|n| FindWindowExW(Some(n), None, w!("SysPager"), None))
+                .and_then(|p| FindWindowExW(Some(p), None, w!("ToolbarWindow32"), None));
+            bars.extend(bar);
+        }
+        if let Ok(overflow) = FindWindowW(w!("NotifyIconOverflowWindow"), None) {
+            bars.extend(FindWindowExW(
+                Some(overflow),
+                None,
+                w!("ToolbarWindow32"),
+                None,
+            ));
+        }
+        for bar in bars {
+            let mut r = RECT::default();
+            if GetClientRect(bar, &mut r).is_err() {
+                continue;
+            }
+            for y in (0..r.bottom.min(400)).step_by(8) {
+                for x in (0..r.right.min(2000)).step_by(8) {
+                    let at = ((y as u32) << 16) | (x as u32 & 0xffff);
+                    let _ = PostMessageW(
+                        Some(bar),
+                        WM_MOUSEMOVE,
+                        windows::Win32::Foundation::WPARAM(0),
+                        LPARAM(at as isize),
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn show_tray_icon(data: &mut windows::Win32::UI::Shell::NOTIFYICONDATAW) -> bool {
     use windows::Win32::UI::Shell::{
         NIF_GUID, NIM_ADD, NIM_DELETE, NIM_SETVERSION, Shell_NotifyIconW,
@@ -2164,6 +2435,10 @@ fn show_tray_icon(data: &mut windows::Win32::UI::Shell::NOTIFYICONDATAW) -> bool
     if data.uFlags.0 & NIF_GUID.0 != 0 {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, data);
+            // The icon of a copy from before each place had its own.
+            let mut old = *data;
+            old.guidItem = TRAY_GUID;
+            let _ = Shell_NotifyIconW(NIM_DELETE, &old);
         }
         if add(data) {
             return true;
@@ -2278,7 +2553,9 @@ impl NotifyIcon {
                 uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP | NIF_GUID,
                 uCallbackMessage: TRAY_MESSAGE,
                 hIcon: icon,
-                guidItem: TRAY_GUID,
+                guidItem: std::env::current_exe()
+                    .map(|exe| tray_guid(&exe.to_string_lossy()))
+                    .unwrap_or(TRAY_GUID),
                 ..Default::default()
             };
             for (slot, c) in data.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
@@ -2289,6 +2566,7 @@ impl NotifyIcon {
             // Early at sign-in the taskbar may not be there yet; the icon is
             // added again when Explorer says it has started.
             show_tray_icon(&mut data);
+            sweep_dead_tray_icons();
             TRAY.with(|tray| {
                 *tray.borrow_mut() = Some(TrayState {
                     on_click: Box::new(on_click),
@@ -2321,9 +2599,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_place_bruma_runs_from_has_its_own_lasting_tray_id() {
+        let installed = tray_guid(r"C:\Users\a\AppData\Local\Programs\Bruma\bruma.exe");
+        let same = tray_guid(r"c:\users\a\appdata\local\programs\bruma\BRUMA.EXE");
+        let elsewhere = tray_guid(r"D:\tools\bruma.exe");
+        assert_eq!(installed, same, "the same place, however it is spelt");
+        assert_ne!(installed, elsewhere);
+        assert_ne!(installed, windows::core::GUID::zeroed());
+        // A version 5 style identifier (name based).
+        assert_eq!(installed.data3 >> 12, 5);
+    }
+
+    #[test]
     fn a_folder_on_a_mapped_drive_becomes_the_network_folder() {
         assert_eq!(on_share(r"\server\pics", r"\bruma"), r"\server\pics\bruma");
         assert_eq!(on_share(r"\server\pics\", r"\"), r"\server\pics");
         assert_eq!(on_share(r"\server\pics", ""), r"\server\pics");
+    }
+
+    #[test]
+    fn an_alarm_wakes_at_its_time_or_at_once_when_rung() {
+        let alarm = std::sync::Arc::new(Alarm::new());
+        let started = std::time::Instant::now();
+        let rung = alarm.wait(Some(started + std::time::Duration::from_millis(40)));
+        let took = started.elapsed();
+        assert!(!rung, "woke by its time");
+        assert!(took >= std::time::Duration::from_millis(38), "{took:?}");
+        assert!(took < std::time::Duration::from_millis(80), "{took:?}");
+        let ringer = alarm.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            ringer.ring();
+        });
+        let started = std::time::Instant::now();
+        let rung = alarm.wait(None);
+        assert!(rung, "rung");
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn the_keyboard_thread_looks_around_only_when_it_has_something_to_decide() {
+        // Run as administrator, hook on for good: nothing to decide.
+        assert!(!keys_need_a_look(true, false));
+        // The hook comes and goes with games.
+        assert!(keys_need_a_look(false, false));
+        // Not run as administrator: watch for one in front.
+        assert!(keys_need_a_look(true, true));
     }
 }

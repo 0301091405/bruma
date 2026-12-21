@@ -129,10 +129,50 @@ struct Shared {
     clip: Duration,
     /// When recording stopped for the overlay on screen: where a GIF ends.
     paused_at: Mutex<Option<Instant>>,
+    /// Wakes the recorder: for a capture, when the overlay closes, to stop.
+    alarm: platform::Alarm,
 }
 
 /// How long to wait between two samples. Things appear and vanish because
 /// somebody did something, so input brings the full pace back at once.
+/// Whether the recorder rests (records nothing, holds nothing) for what has
+/// the user's attention: a locked or sleeping screen, or a game or a film
+/// filling it unless recording over them was asked for.
+fn resting_now(attention: Attention, in_fullscreen: bool) -> bool {
+    match attention {
+        Attention::Desktop => false,
+        Attention::FullScreen => !in_fullscreen,
+        Attention::Away => true,
+    }
+}
+
+/// When the recorder must next wake by itself (a capture, the overlay
+/// closing and stopping all wake it at once): never while `paused`; when
+/// recording may start again after an overlay, at `resume_at`; on the `beat`
+/// while `steady`, keeping the screen for GIFs; twice a second when `slow`
+/// (resting under a game or a locked screen, or on battery saver);
+/// otherwise often enough to notice the user is back.
+fn wake_at(
+    now: Instant,
+    paused: bool,
+    resume_at: Instant,
+    steady: bool,
+    beat: Instant,
+    slow: bool,
+) -> Option<Instant> {
+    if paused {
+        None
+    } else if now < resume_at {
+        Some(resume_at)
+    } else if steady {
+        Some(beat)
+    } else if slow {
+        Some(now + INTERVAL)
+    } else {
+        Some(now + TICK)
+    }
+}
+
 fn pace(unchanged_for: Duration, idle_for: Duration, window: Duration) -> Duration {
     if unchanged_for >= QUIET_AFTER && idle_for >= QUIET_AFTER {
         QUIET_INTERVAL.min(window / 2).max(INTERVAL)
@@ -147,6 +187,42 @@ pub struct Rewind {
     thread: thread::JoinHandle<()>,
 }
 
+/// A change smaller than this many pixels (a blinking caret, a ticking
+/// digit) is recorded but does not stop the quiet pace.
+const TINY: usize = 1000;
+
+/// Whether what changed (`None`: not known) counts as the screen changing,
+/// for the pace of sampling.
+fn counts_as_change(areas: Option<&[Area]>) -> bool {
+    areas.is_none_or(|areas| areas.iter().map(|a| a.w * a.h).sum::<usize>() >= TINY)
+}
+
+/// Adds a frame known to differ from the newest, and drops the frames that
+/// are now too old or over the budget; returns those.
+fn add_new(
+    frames: &mut VecDeque<Recorded>,
+    image: Image,
+    origin: (i32, i32),
+    now: Instant,
+    window: Duration,
+) -> Vec<Recorded> {
+    frames.push_back(Recorded {
+        image: Arc::new(image),
+        origin,
+        last_seen: now,
+    });
+    prune(frames, now, window)
+}
+
+/// The memory of a dropped frame nothing else holds, for the next frame.
+fn spare_from(dropped: Vec<Recorded>) -> Option<Vec<u8>> {
+    dropped
+        .into_iter()
+        .find_map(|r| Arc::try_unwrap(r.image).ok().map(|image| image.rgba))
+}
+
+/// (Tests file samples through this.)
+#[cfg(test)]
 /// Adds a sample: an unchanged screen refreshes the newest frame instead of
 /// adding one; frames older than `window` or over the memory budget are dropped.
 fn record(
@@ -167,24 +243,37 @@ fn record(
     prune(frames, now, window);
 }
 
-/// The screen still looks like the newest frame.
+/// The screen still looks like the newest frame. (Tests use this.)
+#[cfg(test)]
 fn seen_again(frames: &mut VecDeque<Recorded>, now: Instant, window: Duration) {
+    let _ = prune_after_seen(frames, now, window);
+}
+
+/// The screen still looks like the newest frame: it is marked as seen now,
+/// and the frames dropped as too old or over the budget are returned.
+fn prune_after_seen(
+    frames: &mut VecDeque<Recorded>,
+    now: Instant,
+    window: Duration,
+) -> Vec<Recorded> {
     if let Some(last) = frames.back_mut() {
         last.last_seen = now;
     }
-    prune(frames, now, window);
+    prune(frames, now, window)
 }
 
-/// Drops frames older than `window` or over the memory budget.
-fn prune(frames: &mut VecDeque<Recorded>, now: Instant, window: Duration) {
+/// Drops frames older than `window` or over the memory budget; returns them.
+fn prune(frames: &mut VecDeque<Recorded>, now: Instant, window: Duration) -> Vec<Recorded> {
     let bytes = |f: &VecDeque<Recorded>| f.iter().map(|r| r.image.rgba.len()).sum::<usize>();
     let pixels = frames.back().map_or(0, |r| r.image.rgba.len() / 4);
     let (_, budget) = budgets_here(pixels, window);
+    let mut dropped = Vec::new();
     while frames.len() > 1
         && (now.duration_since(frames[0].last_seen) > window || bytes(frames) > budget)
     {
-        frames.pop_front();
+        dropped.extend(frames.pop_front());
     }
+    dropped
 }
 
 /// The recorded frames that can precede a capture of `now`, oldest first.
@@ -314,6 +403,13 @@ impl Eyes {
         }
     }
 
+    /// With duplication: which duplicator, and every part of the picture that
+    /// changed since the last call.
+    fn changes(&mut self) -> Option<(u64, Vec<Area>)> {
+        let duplicator = self.duplicator.as_mut()?;
+        Some((duplicator.id(), duplicator.take_changes()))
+    }
+
     /// Reads the screen. The flag says that the screen is known not to have
     /// changed since the last look. With duplication the picture is the one
     /// [`Eyes::poll`] brought up to date.
@@ -361,15 +457,61 @@ struct Recorder<'a> {
     /// that "nothing changed since" means "the newest frame still holds".
     in_step: bool,
     changed_at: Instant,
+    /// The duplicator the newest frame came from, if it came from one.
+    built_from: Option<u64>,
+    /// An old frame's memory, for the next frame.
+    spare: Option<Vec<u8>>,
+    /// For the trace: what the beats cost.
+    costs: Costs,
+}
+
+/// For the trace: what the tape's beats cost, summed and reported now and
+/// then.
+#[derive(Default)]
+struct Costs {
+    beats: u32,
+    changed: u32,
+    poll: Duration,
+    tape: Duration,
+    area: usize,
+    pieces: usize,
+}
+
+impl Costs {
+    fn add(&mut self, poll: Duration, tape: Duration, area: usize, pieces: usize) {
+        self.beats += 1;
+        self.changed += (pieces > 0) as u32;
+        self.poll += poll;
+        self.tape += tape;
+        self.area += area;
+        self.pieces += pieces;
+        if self.beats >= 150 {
+            let n = self.changed.max(1) as f64;
+            note(|| {
+                format!(
+                    "rewind: {} beats, {} changed; per beat {:.2} ms reading, per change {:.2} ms taping, {:.0} px in {:.1} pieces",
+                    self.beats,
+                    self.changed,
+                    self.poll.as_secs_f64() * 1000.0 / self.beats as f64,
+                    self.tape.as_secs_f64() * 1000.0 / n,
+                    self.area as f64 / n,
+                    self.pieces as f64 / n
+                )
+            });
+            *self = Self::default();
+        }
+    }
 }
 
 impl Recorder<'_> {
     /// Brings the duplicated picture up to date and puts what changed on
     /// the tape.
     fn refresh(&mut self, now: Instant) {
+        let polled = Instant::now();
         let Some(changed) = self.eyes.poll() else {
             return;
         };
+        let poll_took = polled.elapsed();
         if self.shared.clip.is_zero() {
             return;
         }
@@ -385,7 +527,18 @@ impl Recorder<'_> {
         match tape.as_mut() {
             Some((tape, origin)) if tape.size() == (w, h) && *origin == raw.origin => {
                 if changed {
+                    let taped = Instant::now();
                     tape.record(raw.bytes, duplicator.dirty(), ms);
+                    if crate::tracing() {
+                        let area: usize = duplicator.dirty().iter().map(|a| a.w * a.h).sum();
+                        self.costs
+                            .add(poll_took, taped.elapsed(), area, duplicator.dirty().len());
+                    }
+                } else {
+                    tape.expire(ms);
+                    if crate::tracing() {
+                        self.costs.add(poll_took, Duration::ZERO, 0, 0);
+                    }
                 }
             }
             _ => {
@@ -428,6 +581,7 @@ impl Recorder<'_> {
         if game {
             self.eyes.settle(400);
         }
+        let changes = self.eyes.changes();
         let Some((raw, same)) = self.eyes.look() else {
             self.in_step = false;
             return None;
@@ -443,18 +597,67 @@ impl Recorder<'_> {
             .lock()
             .ok()
             .and_then(|frames| frames.back().map(|r| (r.image.clone(), r.origin)));
+        // What changed since the newest frame, when that is known for sure:
+        // it came from this same duplicator, which kept count of every part
+        // it brought up to date since. Then only those parts are looked at.
+        let (w, h) = (raw.width as usize, raw.height as usize);
+        let known = match (&changes, &newest) {
+            (Some((id, areas)), Some((image, origin)))
+                if self.in_step
+                    && self.built_from == Some(*id)
+                    && *origin == raw.origin
+                    && (image.width, image.height) == (raw.width, raw.height)
+                    && areas.iter().map(|a| a.w * a.h).sum::<usize>() * 2 < w * h =>
+            {
+                Some(areas.as_slice())
+            }
+            _ => None,
+        };
         let unchanged = newest.as_ref().is_some_and(|(image, origin)| {
             *origin == raw.origin
-                && ((same && self.in_step) || image.matches_bgrx(raw.width, raw.height, raw.bytes))
+                && ((same && self.in_step)
+                    || match known {
+                        Some(areas) => {
+                            image.matches_bgrx_in(raw.width, raw.height, raw.bytes, areas)
+                        }
+                        None => image.matches_bgrx(raw.width, raw.height, raw.bytes),
+                    })
         });
-        let convert = || Image::from_bgrx(raw.width, raw.height, raw.bytes);
+        let spare = if unchanged { None } else { self.spare.take() };
         let fresh = (!unchanged).then(|| {
-            if urgent {
-                convert()
-            } else {
-                bruma_core::par::on_this_thread(convert)
+            let spare = spare.unwrap_or_default();
+            match (known, &newest) {
+                (Some(areas), Some((image, _))) => {
+                    image.patched_from_bgrx(raw.width, raw.height, raw.bytes, areas, spare)
+                }
+                _ => {
+                    let convert =
+                        || Image::from_bgrx_reusing(spare, raw.width, raw.height, raw.bytes);
+                    if urgent {
+                        convert()
+                    } else {
+                        bruma_core::par::on_this_thread(convert)
+                    }
+                }
             }
         });
+        // In the trace only: a frame built from the changed parts must be the
+        // frame a whole conversion gives.
+        if crate::tracing() {
+            if let (Some(areas), Some(image)) = (known, &fresh) {
+                if *image != Image::from_bgrx(raw.width, raw.height, raw.bytes) {
+                    note(|| {
+                        format!(
+                            "rewind: MISMATCH in a frame built from {} parts",
+                            areas.len()
+                        )
+                    });
+                }
+            }
+        }
+        let counts = counts_as_change(known);
+        let parts = known.filter(|_| !unchanged).map(<[Area]>::len);
+        let from = changes.as_ref().map(|(id, _)| *id);
         // For the trace only: what moved on a screen that will not hold still.
         let what = match (&newest, &fresh) {
             // (Not for a capture: describing the change would keep it waiting.)
@@ -469,18 +672,31 @@ impl Recorder<'_> {
         let at = Instant::now();
         match fresh {
             Some(image) => {
-                self.changed_at = started;
-                record(&mut frames, image, origin, at, window);
+                if counts {
+                    self.changed_at = started;
+                }
+                let dropped = add_new(&mut frames, image, origin, at, window);
+                drop(frames);
+                if let Some(spare) = spare_from(dropped) {
+                    self.spare = Some(spare);
+                }
+                frames = self.shared.frames.lock().ok()?;
             }
-            None => seen_again(&mut frames, at, window),
+            None => {
+                let _ = prune_after_seen(&mut frames, at, window);
+            }
         }
         self.in_step = true;
+        self.built_from = from;
         note(|| {
             format!(
-                "rewind: {} in {:.1} ms, {what}, {} frames held",
+                "rewind: {} in {:.1} ms, {what}, {} frames held{}",
                 if urgent { "shot" } else { "sampled" },
                 started.elapsed().as_secs_f64() * 1000.0,
-                frames.len()
+                frames.len(),
+                parts
+                    .map(|n| format!(", built from {n} parts"))
+                    .unwrap_or_default()
             )
         });
         frames.back().map(|r| Shot {
@@ -501,35 +717,49 @@ fn run(shared: &Shared, requests: mpsc::Receiver<Request>, in_fullscreen: bool, 
         eyes: Eyes::new(fast),
         in_step: false,
         changed_at: Instant::now(),
+        built_from: None,
+        spare: None,
+        costs: Costs::default(),
     };
     let mut sampled_at = Instant::now();
-    // For GIFs the screen is looked at on a steady beat of thirty a second.
-    // Waiting on the channel would wake on the system's coarse clock (every
-    // 15.6 ms), turning 33 ms into 47; a plain sleep is precise.
-    let steady = !shared.clip.is_zero();
+    // For GIFs the screen is looked at on a steady beat of thirty a second,
+    // on a precise timer (the system's coarse clock would turn 33 ms into
+    // 47). Otherwise the thread sleeps until something is due, and a capture
+    // or the overlay closing wakes it at once.
+    let gifs = !shared.clip.is_zero();
     let mut beat = Instant::now();
     let mut power = platform::power();
     let mut power_at = Instant::now();
+    let mut resting = false;
     loop {
-        let request = if steady {
-            let now = Instant::now();
-            if beat > now {
-                thread::sleep(beat - now);
-            }
+        let steady = gifs && power != platform::Power::Saving && recorder.eyes.duplicator.is_some();
+        let resume_at = shared
+            .resume_at
+            .lock()
+            .map(|t| *t)
+            .unwrap_or_else(|_| Instant::now());
+        let until = wake_at(
+            Instant::now(),
+            shared.paused.load(Ordering::Relaxed),
+            resume_at,
+            steady,
+            beat,
+            resting || power == platform::Power::Saving,
+        );
+        let rung = shared.alarm.wait(until);
+        let request = match requests.try_recv() {
+            Ok(reply) => Ok(reply),
+            Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
+            Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+        };
+        if steady && !rung {
             beat += beat_for(power);
             let now = Instant::now();
             if beat < now {
                 // Fell behind (the machine was busy): start the beat again.
                 beat = now + beat_for(power);
             }
-            match requests.try_recv() {
-                Ok(reply) => Ok(reply),
-                Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
-                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
-            }
-        } else {
-            requests.recv_timeout(TICK)
-        };
+        }
         match request {
             Ok(reply) => {
                 let shot = recorder.sample(platform::attention(), true);
@@ -549,6 +779,11 @@ fn run(shared: &Shared, requests: mpsc::Receiver<Request>, in_fullscreen: bool, 
         }
         if shared.stopped.load(Ordering::Relaxed) {
             break;
+        }
+        // Rung without a capture to answer: the overlay closed or the
+        // recorder is to stop; think again about when to wake.
+        if rung {
+            continue;
         }
         let now = Instant::now();
         let waiting = shared.resume_at.lock().is_ok_and(|t| now < *t);
@@ -582,11 +817,7 @@ fn run(shared: &Shared, requests: mpsc::Receiver<Request>, in_fullscreen: bool, 
         }
         sampled_at = now;
         let attention = platform::attention();
-        let resting = match attention {
-            Attention::Desktop => false,
-            Attention::FullScreen => !in_fullscreen,
-            Attention::Away => true,
-        };
+        resting = resting_now(attention, in_fullscreen);
         if resting {
             // Nothing is of use while resting; give the memory back, and
             // leave the monitor to whatever fills it.
@@ -604,6 +835,7 @@ fn run(shared: &Shared, requests: mpsc::Receiver<Request>, in_fullscreen: bool, 
             if let Ok(mut tape) = shared.tape.lock() {
                 *tape = None;
             }
+            recorder.spare = None;
             recorder.in_step = false;
         } else if records {
             recorder.sample(attention, false);
@@ -639,6 +871,7 @@ impl Rewind {
             epoch: Instant::now(),
             clip: Duration::from_secs_f32(clip),
             paused_at: Mutex::new(None),
+            alarm: platform::Alarm::new(),
         });
         let worker = shared.clone();
         let (requests, inbox) = mpsc::channel();
@@ -662,6 +895,7 @@ impl Rewind {
         // behind whatever else is busy.
         platform::hurry(&self.thread);
         self.requests.send(reply).ok()?;
+        self.shared.alarm.ring();
         // Over a game the recorder first sets duplication up, and nothing
         // else sees the game: worth waiting for.
         let within = if platform::attention() == Attention::FullScreen {
@@ -689,6 +923,7 @@ impl Rewind {
             *at = None;
         }
         self.shared.paused.store(false, Ordering::Relaxed);
+        self.shared.alarm.ring();
     }
 
     /// The last seconds of `area` of the desktop picture whose top-left
@@ -725,6 +960,7 @@ impl Rewind {
 impl Drop for Rewind {
     fn drop(&mut self) {
         self.shared.stopped.store(true, Ordering::Relaxed);
+        self.shared.alarm.ring();
     }
 }
 
@@ -938,5 +1174,49 @@ mod tests {
         // Within the window, plus the slack of the quiet pace, it still counts.
         let soon = t + WINDOW + QUIET_INTERVAL;
         assert_eq!(before(&frames, &image(2), (0, 0), soon, WINDOW).len(), 1);
+    }
+
+    #[test]
+    fn the_recorder_sleeps_until_it_has_something_to_do() {
+        let now = Instant::now();
+        let beat = now + Duration::from_millis(20);
+        let wake =
+            |paused, resume_at, steady, slow| wake_at(now, paused, resume_at, steady, beat, slow);
+        // With the overlay open nothing is due: only resume() wakes it.
+        assert_eq!(wake(true, now, true, false), None);
+        // Settling after the overlay: until it has settled.
+        let settled = now + SETTLE;
+        assert_eq!(wake(false, settled, true, false), Some(settled));
+        // Keeping the screen for GIFs: on the beat.
+        assert_eq!(wake(false, now, true, false), Some(beat));
+        // Under a game, locked, or on battery saver: twice a second.
+        assert_eq!(wake(false, now, false, true), Some(now + INTERVAL));
+        // Otherwise often enough to notice the user is back.
+        assert_eq!(wake(false, now, false, false), Some(now + TICK));
+    }
+
+    #[test]
+    fn a_blinking_caret_does_not_keep_the_recorder_from_its_quiet_pace() {
+        let caret = [Area::new(500, 300, 2, 18)];
+        assert!(!counts_as_change(Some(&caret)), "a caret");
+        let tooltip = [Area::new(500, 300, 200, 30)];
+        assert!(counts_as_change(Some(&tooltip)), "a tooltip");
+        assert!(counts_as_change(None), "not known: a change");
+    }
+
+    #[test]
+    fn an_expired_frame_gives_its_memory_to_the_next() {
+        let t = Instant::now();
+        let mut frames = VecDeque::new();
+        record(&mut frames, image(1), (0, 0), t, WINDOW);
+        let dropped = add_new(&mut frames, image(2), (0, 0), t + WINDOW * 2, WINDOW);
+        assert_eq!(frames.len(), 1);
+        let spare = spare_from(dropped).expect("the old frame's buffer");
+        assert_eq!(spare.capacity(), image(1).rgba.len());
+        // A frame still shared (a session holds it) is not taken.
+        let held = frames[0].image.clone();
+        let dropped = add_new(&mut frames, image(3), (0, 0), t + WINDOW * 4, WINDOW);
+        assert!(spare_from(dropped).is_none());
+        drop(held);
     }
 }

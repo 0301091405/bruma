@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::diff;
 use crate::doc::{Annotation, Doc, Shape};
+use crate::elements::{self, Element, ElementKind, alike};
 use crate::export::flatten_scaled;
 use crate::geom::{Point, Rect, constrain_45, constrain_square};
 use crate::image::Image;
@@ -117,6 +118,12 @@ pub enum Input {
     /// Words recognised in the image sent with [`Effect::FindWords`], in
     /// screen coordinates.
     Words(Vec<Word>),
+    /// The elements the system reports at point `at`, asked for with
+    /// [`Effect::FindElements`]: the deepest first, then what holds it.
+    Elements {
+        at: Point,
+        chain: Vec<Element>,
+    },
     /// Links and QR codes found in frame `frame` (see [`Session::links`]).
     Links {
         frame: usize,
@@ -142,6 +149,9 @@ pub enum Effect {
     /// Recognise the words in this image, whose top-left corner is at the
     /// given screen position, and answer with [`Input::Words`].
     FindWords(Image, Point),
+    /// Ask the system what element is at this point of the newest frame,
+    /// and answer with [`Input::Elements`].
+    FindElements(Point),
     /// Make a GIF of this area of the screen: the application fetches the
     /// recording and answers with [`Session::enter_clip`], or with
     /// [`Session::say`] when there is none.
@@ -191,8 +201,12 @@ impl Frame {
 pub struct Options {
     /// UI scale factor (1.0 = 96 DPI).
     pub scale: f32,
-    /// Initial ink, an index into the palette.
+    /// Initial ink, an index into the palette; 6 is the custom ink.
     pub color: u8,
+    /// The custom ink.
+    pub custom: [u8; 3],
+    /// Boxes and ellipses drawn filled.
+    pub filled: bool,
     /// Initial stroke width in logical pixels.
     pub stroke: f32,
     /// Whether selections snap to what is on screen.
@@ -210,6 +224,8 @@ impl Default for Options {
         Self {
             scale: 1.0,
             color: 0,
+            custom: theme::PALETTE[5],
+            filled: false,
             stroke: 3.0,
             snap: true,
             framed: false,
@@ -288,6 +304,8 @@ impl ClipBar {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prefs {
     pub color: u8,
+    pub custom: [u8; 3],
+    pub filled: bool,
     pub stroke: f32,
     pub snap: bool,
     pub framed: bool,
@@ -379,6 +397,16 @@ pub struct Session {
     selection: Option<Rect>,
     tool: Tool,
     color: u8,
+    /// The custom ink (`color` 6).
+    custom: [u8; 3],
+    /// Boxes and ellipses drawn filled.
+    filled: bool,
+    /// The colour panel is open.
+    panel_open: bool,
+    /// A hex code being typed into the panel.
+    hex: Option<String>,
+    /// The next press on the picture takes its colour.
+    picking: bool,
     stroke: f32,
     doc: Doc,
     drag: Drag,
@@ -417,14 +445,26 @@ pub struct Session {
     /// one offered is, and the smallest area it is counted from.
     level: usize,
     level_base: Option<Rect>,
-}
-
-/// Whether two areas are the same to the eye: every edge within a few pixels.
-fn alike(a: &Rect, b: &Rect) -> bool {
-    (a.x - b.x).abs() <= 6.0
-        && (a.y - b.y).abs() <= 6.0
-        && (a.right() - b.right()).abs() <= 6.0
-        && (a.bottom() - b.bottom()).abs() <= 6.0
+    /// What the pixels show around the pointer, smallest first, and the
+    /// frame they were found in.
+    pixels: Vec<Rect>,
+    pixels_frame: usize,
+    /// Whether the areas enclosing the first pixel find were looked for.
+    pixels_enclosed: bool,
+    /// The elements of the last answer the newest frame shows, where it
+    /// shows them; the deepest one asked about, as reported; and every
+    /// element shown so far, for edges to snap to while dragging.
+    elements: Vec<Element>,
+    deepest: Option<(Rect, Option<Rect>)>,
+    known: Vec<Rect>,
+    /// Where the system was last asked.
+    asked_at: Option<Point>,
+    /// Windows the system is not asked about and whose pixels decide: an
+    /// open menu, a tooltip, a pinned capture.
+    covers: Vec<Rect>,
+    /// Windows that answered with nothing (a program that is not asked, or
+    /// one that does not answer): not asked again in this capture.
+    silent: Vec<Option<Rect>>,
 }
 
 impl Session {
@@ -460,7 +500,12 @@ impl Session {
             scale: options.scale.max(0.5),
             selection: None,
             tool: Tool::Select,
-            color: options.color % theme::PALETTE.len() as u8,
+            color: options.color % (theme::PALETTE.len() as u8 + 1),
+            custom: options.custom,
+            filled: options.filled,
+            panel_open: false,
+            hex: None,
+            picking: false,
             stroke: options.stroke.clamp(theme::STROKE_MIN, theme::STROKE_MAX),
             doc: Doc::new(),
             drag: Drag::None,
@@ -488,6 +533,15 @@ impl Session {
             panes: Vec::new(),
             level: 0,
             level_base: None,
+            pixels: Vec::new(),
+            pixels_frame: usize::MAX,
+            pixels_enclosed: false,
+            elements: Vec::new(),
+            deepest: None,
+            known: Vec::new(),
+            asked_at: None,
+            covers: Vec::new(),
+            silent: Vec::new(),
         }
     }
 
@@ -507,6 +561,21 @@ impl Session {
             .collect();
     }
 
+    /// Menus, tooltips and other small windows in front, in screen-image
+    /// coordinates: over them the pixels decide and nothing is asked.
+    pub fn set_covers(&mut self, covers: Vec<Rect>) {
+        let bounds = self.screen().bounds();
+        self.covers = covers
+            .into_iter()
+            .map(|r| r.round().intersect(&bounds))
+            .filter(|r| !r.is_empty())
+            .collect();
+    }
+
+    fn in_cover(&self, p: Point) -> bool {
+        self.covers.iter().any(|r| r.contains(p))
+    }
+
     /// The top-level window under the pointer, front-most first.
     fn window_under(&self, p: Point) -> Option<Rect> {
         self.windows.iter().copied().find(|w| w.contains(p))
@@ -521,31 +590,105 @@ impl Session {
         }
         let p = self.pointer;
         let window = self.window_under(p);
-        let mut found: Vec<Rect> = Vec::new();
-        if let Hover::Flat(rect, _) | Hover::Busy(rect) = self.hover {
-            found.push(rect);
-        }
-        if let Some(w) = window {
-            found.extend(
+        let panes: Vec<Rect> = window
+            .map(|w| {
                 self.panes
                     .iter()
                     .filter(|(owner, pane)| alike(owner, &w) && pane.contains(p))
-                    .map(|(_, pane)| *pane),
-            );
+                    .map(|(_, pane)| *pane)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pixels: &[Rect] = match self.hover {
+            Hover::Flat(..) | Hover::Busy(_) => &self.pixels,
+            _ => &[],
+        };
+        // What the system reports is about "now", not an earlier frame, and
+        // about the window it was asked about, not one in front of it or a
+        // menu over it.
+        let usable = self.frame == self.newest()
+            && !self.in_cover(p)
+            && self.deepest.is_some_and(|(_, asked_in)| asked_in == window);
+        let elements: &[Element] = if usable { &self.elements } else { &[] };
+        // The answer leads only where its deepest element is: elsewhere (the
+        // next button along, before its own answer) the pixels may be nearer.
+        let lead = self.deepest.is_some_and(|(deepest, _)| deepest.contains(p));
+        elements::fuse(p, elements, pixels, &panes, window, lead)
+    }
+
+    /// The index of the newest frame, "now".
+    fn newest(&self) -> usize {
+        self.frames.len() - 1
+    }
+
+    /// Whether to ask the system what is at `p`: snapping, on the newest
+    /// frame, nothing chosen or being dragged, and not still inside the
+    /// deepest element of the last answer in the same window. An answer
+    /// about as large as its window says little yet (a browser may still be
+    /// making its details ready): then it is asked again further on.
+    fn wants_elements(&self, p: Point) -> bool {
+        if !(self.snapping()
+            && !self.in_cover(p)
+            && self.clip.is_none()
+            && self.frame == self.newest()
+            && self.selection.is_none()
+            && self.drag == Drag::None)
+        {
+            return false;
         }
-        found.sort_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)));
-        let mut out: Vec<Rect> = Vec::new();
-        for rect in found {
-            // Something with the edges of the window is the window, which
-            // comes last; the page of a full-screen browser is not.
-            let whole = window.is_some_and(|w| alike(&rect, &w));
-            if whole || out.iter().any(|r| alike(r, &rect)) {
-                continue;
-            }
-            out.push(rect);
+        let window = self.window_under(p);
+        if self.silent.contains(&window) {
+            return false;
         }
-        out.extend(window);
-        out
+        let Some((deepest, asked_in)) = self.deepest else {
+            return true;
+        };
+        if !deepest.contains(p) || asked_in != window {
+            return true;
+        }
+        let whole = window.unwrap_or_else(|| self.screen().bounds());
+        let broad = deepest.w * deepest.h >= 0.9 * whole.w * whole.h;
+        broad && self.asked_at.is_none_or(|a| a.distance(p) >= 32.0)
+    }
+
+    /// The nearest edge of an element shown so far within `reach` of `at`,
+    /// along a side that overlaps `lo..hi`: vertical edges when `vertical`.
+    fn known_edge(&self, at: f32, lo: f32, hi: f32, reach: f32, vertical: bool) -> Option<f32> {
+        if self.frame != self.newest() {
+            return None;
+        }
+        let (lo, hi) = (lo.min(hi), lo.max(hi));
+        self.known
+            .iter()
+            .flat_map(|r| {
+                let (a, b, s0, s1) = if vertical {
+                    (r.x, r.right(), r.y, r.bottom())
+                } else {
+                    (r.y, r.bottom(), r.x, r.right())
+                };
+                let overlaps = s0 < hi && s1 > lo;
+                [a, b].into_iter().filter(move |_| overlaps)
+            })
+            .filter(|e| (e - at).abs() <= reach)
+            .min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pointer_for_test(&self) -> Point {
+        self.pointer
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pixel_steps_for_test(&self) -> usize {
+        self.pixels.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn screen_mut_for_test(&mut self) -> &mut Image {
+        let n = self.newest();
+        self.hover = Hover::Unknown;
+        self.pixels_frame = usize::MAX;
+        Arc::make_mut(&mut self.frames[n].image)
     }
 
     /// Forgets the chosen size when the smallest area under the pointer is
@@ -588,6 +731,87 @@ impl Session {
     }
     pub fn color(&self) -> u8 {
         self.color
+    }
+
+    /// Whether boxes and ellipses are drawn filled.
+    pub fn filled(&self) -> bool {
+        self.filled
+    }
+
+    /// The custom ink.
+    pub fn custom(&self) -> [u8; 3] {
+        self.custom
+    }
+
+    /// The colour panel, when it is open.
+    pub fn panel(&self) -> Option<crate::colours::PanelLayout> {
+        if !self.panel_open {
+            return None;
+        }
+        let strip = self.strip()?;
+        let monitor = self.monitor_of(strip.rect.center());
+        Some(crate::colours::layout(strip.rect, monitor, self.scale))
+    }
+
+    /// The hex code being typed, without its `#`.
+    pub fn hex_typed(&self) -> Option<&str> {
+        self.hex.as_deref()
+    }
+
+    /// Whether the next press on the picture takes its colour.
+    pub fn picking(&self) -> bool {
+        self.picking
+    }
+
+    fn close_panel(&mut self) {
+        self.panel_open = false;
+        self.hex = None;
+    }
+
+    /// A press while the panel is open: on one of its parts, that part; on
+    /// the ink dot or anywhere else, the panel closes. The press goes no
+    /// further either way.
+    fn press_panel(&mut self, p: Point) -> bool {
+        let Some(panel) = self.panel() else {
+            return false;
+        };
+        if let Some(i) = panel.swatches.iter().position(|r| r.contains(p)) {
+            self.color = i as u8;
+            self.hex = None;
+        } else if panel.eyedropper.contains(p) {
+            self.close_panel();
+            self.picking = true;
+        } else if panel.hex.contains(p) {
+            self.hex = Some(String::new());
+        } else if panel.outline.contains(p) {
+            self.filled = false;
+        } else if panel.filled.contains(p) {
+            self.filled = true;
+        } else if !panel.rect.contains(p) {
+            self.close_panel();
+        }
+        true
+    }
+
+    /// The ink drawings are made with: a palette ink, or the custom one.
+    pub fn ink(&self) -> [u8; 3] {
+        if self.color as usize >= theme::PALETTE.len() {
+            self.custom
+        } else {
+            theme::ink(self.color)
+        }
+    }
+
+    /// Makes `rgb` the ink: its palette ink when it is one, else the
+    /// custom ink.
+    fn set_ink(&mut self, rgb: [u8; 3]) {
+        match theme::PALETTE.iter().position(|p| *p == rgb) {
+            Some(i) => self.color = i as u8,
+            None => {
+                self.custom = rgb;
+                self.color = theme::PALETTE.len() as u8;
+            }
+        }
     }
     /// Stroke width in logical pixels.
     pub fn stroke(&self) -> f32 {
@@ -847,6 +1071,8 @@ impl Session {
     pub fn prefs(&self) -> Prefs {
         Prefs {
             color: self.color,
+            custom: self.custom,
+            filled: self.filled,
             stroke: self.stroke,
             snap: self.snap,
             framed: self.framed,
@@ -898,6 +1124,31 @@ impl Session {
                 },
             },
         };
+        let first = match self.hover {
+            Hover::Flat(rect, _) | Hover::Busy(rect) => Some(rect),
+            _ => None,
+        };
+        if self.pixels.first().copied() != first || self.pixels_frame != self.frame {
+            // Only the thing itself: what encloses it is found when `Tab`
+            // asks (see `enclose_pixels`), as filling a large window takes
+            // far longer than a pointer move may.
+            self.pixels = first.into_iter().collect();
+            self.pixels_enclosed = false;
+            self.pixels_frame = self.frame;
+        }
+    }
+
+    /// Adds the areas enclosing the pixel find, once, for stepping out.
+    fn enclose_pixels(&mut self) {
+        if self.pixels_enclosed {
+            return;
+        }
+        self.pixels_enclosed = true;
+        if let Some(&first) = self.pixels.first() {
+            let window = self.window_under(self.pointer);
+            let more = snap::enclosing(self.screen(), first, window);
+            self.pixels.extend(more);
+        }
     }
 
     /// Snapping is on, and `Alt` is not held to suspend it.
@@ -970,6 +1221,10 @@ impl Session {
             }
             Input::PointerMove(p) => {
                 self.pointer_move(p, &mut fx);
+                if self.wants_elements(p) {
+                    self.asked_at = Some(p);
+                    fx.push(Effect::FindElements(p));
+                }
                 let shown = self.link_button().map(|(button, _)| button);
                 if shown != self.link_shown {
                     self.link_shown = shown;
@@ -978,7 +1233,15 @@ impl Session {
             }
             Input::PointerDown(p) => self.pointer_down(p, &mut fx),
             Input::PointerUp(p) => self.pointer_up(p, &mut fx),
-            Input::SecondaryDown => self.escape(&mut fx),
+            Input::SecondaryDown => {
+                if self.panel_open || self.hex.is_some() || self.picking {
+                    self.close_panel();
+                    self.picking = false;
+                    fx.push(Effect::Redraw);
+                } else {
+                    self.escape(&mut fx);
+                }
+            }
             Input::Wheel(steps) => {
                 if steps != 0.0 {
                     if self.selecting() && self.drag == Drag::None {
@@ -996,7 +1259,7 @@ impl Session {
                 self.key(key, mods, &mut fx);
             }
             Input::DoubleClick(p) => {
-                if self.text.is_some() {
+                if self.text.is_some() || self.panel_open || self.picking {
                     return fx;
                 }
                 let hit = self.doc.hit(p, self.hit_tolerance());
@@ -1014,7 +1277,7 @@ impl Session {
                     self.selected = None;
                     self.drag = Drag::None;
                     self.tool = Tool::Text;
-                    self.color = color;
+                    self.set_ink(color);
                     self.text = Some(TextEdit { at, text });
                     fx.push(Effect::Redraw);
                 } else if self.tool == Tool::Select
@@ -1024,6 +1287,35 @@ impl Session {
                 {
                     self.drag = Drag::None;
                     self.finish(Output::Copy, &mut fx);
+                }
+            }
+            Input::Elements { at, chain } => {
+                if self.frame == self.newest() {
+                    let before = self.hover_target();
+                    let asked_in = self.window_under(at);
+                    if chain.is_empty() && !self.silent.contains(&asked_in) {
+                        self.silent.push(asked_in);
+                    }
+                    self.deepest = chain.first().map(|e| (e.rect, asked_in));
+                    let screen = self.frames[self.newest()].image.clone();
+                    self.elements = chain
+                        .iter()
+                        .filter_map(|e| {
+                            elements::verify(&screen, e.rect)
+                                .map(|rect| Element { rect, kind: e.kind })
+                        })
+                        .collect();
+                    for e in &self.elements {
+                        let new = e.kind != ElementKind::Text
+                            && !self.known.iter().any(|k| alike(k, &e.rect));
+                        if new && self.known.len() < 512 {
+                            self.known.push(e.rect);
+                        }
+                    }
+                    self.settle_level();
+                    if self.hover_target() != before {
+                        fx.push(Effect::Redraw);
+                    }
                 }
             }
             Input::Links { frame, links } => {
@@ -1054,7 +1346,18 @@ impl Session {
                 fx.push(Effect::Redraw);
             }
             Input::Text(typed) => {
-                if let Some(edit) = &mut self.text {
+                if let Some(code) = &mut self.hex {
+                    for c in typed.chars().filter(char::is_ascii_hexdigit) {
+                        if code.len() < 6 {
+                            code.push(c.to_ascii_lowercase());
+                        }
+                    }
+                    fx.push(Effect::Redraw);
+                } else if typed.contains('#') && self.text.is_none() && self.selection.is_some() {
+                    self.panel_open = true;
+                    self.hex = Some(String::new());
+                    fx.push(Effect::Redraw);
+                } else if let Some(edit) = &mut self.text {
                     edit.text.extend(typed.chars().filter(|c| !c.is_control()));
                     fx.push(Effect::Redraw);
                 }
@@ -1186,6 +1489,17 @@ impl Session {
         if self.clip_press(p) {
             return;
         }
+        if self.picking {
+            // The colour under the press, in the frame shown.
+            self.picking = false;
+            let c = self.screen().pixel(p.x as i32, p.y as i32);
+            self.custom = [c[0], c[1], c[2]];
+            self.color = theme::PALETTE.len() as u8;
+            return;
+        }
+        if self.press_panel(p) {
+            return;
+        }
         let Some(sel) = self.selection else {
             // The button beside a link copies it; the press goes no further.
             if self.press_link_button(p, fx) {
@@ -1262,9 +1576,11 @@ impl Session {
                     Tool::Line => Shape::Line { from: p, to: p },
                     Tool::Rect => Shape::Rect {
                         rect: Rect::from_points(p, p),
+                        filled: self.filled,
                     },
                     Tool::Ellipse => Shape::Ellipse {
                         rect: Rect::from_points(p, p),
+                        filled: self.filled,
                     },
                     Tool::Blur => Shape::Blur {
                         rect: Rect::from_points(p, p),
@@ -1319,10 +1635,21 @@ impl Session {
                     if self.snapping() {
                         // Both corners look for a real edge nearby.
                         let (screen, reach) = (self.screen(), 8.0 * self.scale);
-                        to.x = snap::snap_x(screen, p.x, anchor.y, p.y, reach);
-                        to.y = snap::snap_y(screen, p.y, anchor.x, to.x, reach);
-                        from.x = snap::snap_x(screen, anchor.x, anchor.y, to.y, reach);
-                        from.y = snap::snap_y(screen, anchor.y, from.x, to.x, reach);
+                        // Edges of elements shown so far come first.
+                        to.x = self
+                            .known_edge(p.x, anchor.y, p.y, reach, true)
+                            .unwrap_or_else(|| snap::snap_x(screen, p.x, anchor.y, p.y, reach));
+                        to.y = self
+                            .known_edge(p.y, anchor.x, to.x, reach, false)
+                            .unwrap_or_else(|| snap::snap_y(screen, p.y, anchor.x, to.x, reach));
+                        from.x = self
+                            .known_edge(anchor.x, anchor.y, to.y, reach, true)
+                            .unwrap_or_else(|| {
+                                snap::snap_x(screen, anchor.x, anchor.y, to.y, reach)
+                            });
+                        from.y = self
+                            .known_edge(anchor.y, from.x, to.x, reach, false)
+                            .unwrap_or_else(|| snap::snap_y(screen, anchor.y, from.x, to.x, reach));
                     }
                     let rect = Rect::from_points(from, to).round().intersect(&bounds);
                     self.selection = Some(rect);
@@ -1351,16 +1678,24 @@ impl Session {
                     // The edges being dragged look for a real edge nearby.
                     let (screen, reach) = (self.screen(), 8.0 * self.scale);
                     if matches!(handle, Handle::W | Handle::NW | Handle::SW) {
-                        l = snap::snap_x(screen, l, t, b, reach);
+                        l = self
+                            .known_edge(l, t, b, reach, true)
+                            .unwrap_or_else(|| snap::snap_x(screen, l, t, b, reach));
                     }
                     if matches!(handle, Handle::E | Handle::NE | Handle::SE) {
-                        r = snap::snap_x(screen, r, t, b, reach);
+                        r = self
+                            .known_edge(r, t, b, reach, true)
+                            .unwrap_or_else(|| snap::snap_x(screen, r, t, b, reach));
                     }
                     if matches!(handle, Handle::N | Handle::NW | Handle::NE) {
-                        t = snap::snap_y(screen, t, l, r, reach);
+                        t = self
+                            .known_edge(t, l, r, reach, false)
+                            .unwrap_or_else(|| snap::snap_y(screen, t, l, r, reach));
                     }
                     if matches!(handle, Handle::S | Handle::SW | Handle::SE) {
-                        b = snap::snap_y(screen, b, l, r, reach);
+                        b = self
+                            .known_edge(b, l, r, reach, false)
+                            .unwrap_or_else(|| snap::snap_y(screen, b, l, r, reach));
                     }
                 }
                 let rect = Rect::from_points(Point::new(l, t), Point::new(r, b))
@@ -1379,8 +1714,8 @@ impl Session {
                         | Shape::Measure { to, .. } => {
                             *to = if shift { constrain_45(anchor, p) } else { p };
                         }
-                        Shape::Rect { rect }
-                        | Shape::Ellipse { rect }
+                        Shape::Rect { rect, .. }
+                        | Shape::Ellipse { rect, .. }
                         | Shape::Blur { rect }
                         | Shape::Focus { rect } => {
                             let corner = if shift {
@@ -1462,6 +1797,31 @@ impl Session {
     }
 
     fn key(&mut self, key: Key, mods: Mods, fx: &mut Vec<Effect>) {
+        if let Some(typed) = &mut self.hex {
+            match key {
+                Key::Escape => self.close_panel(),
+                Key::Enter => {
+                    if let Some(rgb) = crate::colours::parse_hex(typed) {
+                        self.custom = rgb;
+                        self.color = theme::PALETTE.len() as u8;
+                        self.close_panel();
+                    }
+                }
+                Key::Backspace => {
+                    typed.pop();
+                }
+                // Letters and digits are the code, not tools.
+                _ => {}
+            }
+            fx.push(Effect::Redraw);
+            return;
+        }
+        if key == Key::Escape && (self.panel_open || self.picking) {
+            self.close_panel();
+            self.picking = false;
+            fx.push(Effect::Redraw);
+            return;
+        }
         if self.text.is_some() {
             match key {
                 Key::Escape => self.commit_text(),
@@ -1505,6 +1865,7 @@ impl Session {
         match key {
             Key::Tab if self.selecting() && self.drag == Drag::None => {
                 self.settle_level();
+                self.enclose_pixels();
                 let count = self.targets().len();
                 self.level = if mods.shift {
                     self.level.saturating_sub(1)
@@ -1575,13 +1936,20 @@ impl Session {
                     fx.push(Effect::Close);
                     return;
                 }
-                '1'..='6' => {
-                    let index = c as u8 - b'1';
-                    self.color = index;
+                // With a modifier the digit is another character (`#` is
+                // Shift+3, or AltGr+3).
+                '1'..='7' if mods.shift || mods.ctrl || mods.alt => return,
+                'i' => {
+                    self.close_panel();
+                    self.picking = true;
+                }
+                '1'..='7' => {
+                    self.color = c as u8 - b'1';
+                    let ink = self.ink();
                     if let Some(i) = self.selected {
                         self.doc.edit(|v| {
                             if let Some(item) = v.get_mut(i) {
-                                item.color = index;
+                                item.color = ink;
                             }
                         });
                     }
@@ -1611,7 +1979,7 @@ impl Session {
                     let Some(area) = self.selected_screen() else {
                         return;
                     };
-                    let image = self.screen().crop(area);
+                    let image = self.censored(self.screen(), area);
                     {
                         self.notice = Some("reading".into());
                         fx.push(Effect::Redraw);
@@ -1671,6 +2039,13 @@ impl Session {
                 '[' => self.set_stroke(self.stroke - 1.0),
                 ']' => self.set_stroke(self.stroke + 1.0),
                 _ => match Tool::from_key(c) {
+                    // The box or ellipse again: outline or filled.
+                    Some(tool @ (Tool::Rect | Tool::Ellipse))
+                        if self.selection.is_some() && tool == self.tool =>
+                    {
+                        self.filled = !self.filled;
+                        self.notice = Some(if self.filled { "filled" } else { "outline" }.into());
+                    }
                     Some(tool) if self.selection.is_some() => self.set_tool(tool),
                     // A tool picked before choosing an area: stay open to
                     // draw once it is chosen.
@@ -1744,7 +2119,7 @@ impl Session {
             // A saved file can be opened and edited again, and a capture
             // with numbered steps gets a guide to go with it.
             let area = sel.round().intersect(&self.screen().bounds());
-            let items = self
+            let items: Vec<Annotation> = self
                 .doc
                 .items()
                 .iter()
@@ -1754,10 +2129,15 @@ impl Session {
                     item
                 })
                 .collect();
-            fx.push(Effect::Source {
-                original: self.screen().crop(area),
-                items,
-            });
+            // What a blur or a filled shape hides is gone from the kept
+            // original too; those drawings stay in it, not in the list.
+            let (original, items) = crate::export::burn_censors(
+                &self.screen().crop(area),
+                &items,
+                &self.fonts,
+                self.scale,
+            );
+            fx.push(Effect::Source { original, items });
             let steps = self
                 .doc
                 .items()
@@ -1784,7 +2164,7 @@ impl Session {
     fn strip_click(&mut self, item: StripItem, fx: &mut Vec<Effect>) {
         match item {
             StripItem::Tool(tool) => self.set_tool(tool),
-            StripItem::Color => self.color = (self.color + 1) % theme::PALETTE.len() as u8,
+            StripItem::Color => self.panel_open = !self.panel_open,
             StripItem::Undo => self.undo(),
             StripItem::Redo => self.redo(),
             StripItem::Copy => self.finish(Output::Copy, fx),
@@ -1805,9 +2185,25 @@ impl Session {
     /// Reads the text in the selection onto the clipboard, and closes.
     fn copy_text(&mut self, fx: &mut Vec<Effect>) {
         if let Some(area) = self.selected_screen() {
-            fx.push(Effect::ExtractText(self.screen().crop(area)));
+            fx.push(Effect::ExtractText(self.censored(self.screen(), area)));
             fx.push(Effect::Close);
         }
+    }
+
+    /// `area` of `image` with the drawings up to the last censor burned in:
+    /// what a censor hides is not read, copied or compared.
+    fn censored(&self, image: &Image, area: Rect) -> Image {
+        let items: Vec<Annotation> = self
+            .doc
+            .items()
+            .iter()
+            .cloned()
+            .map(|mut item| {
+                item.translate(-area.x, -area.y);
+                item
+            })
+            .collect();
+        crate::export::burn_censors(&image.crop(area), &items, &self.fonts, self.scale).0
     }
 
     /// Two moments side by side with the change outlined, copied like a capture.
@@ -1841,9 +2237,15 @@ impl Session {
             format!("before  {}", label(before.age_ms)),
             format!("after  {}", label(after.age_ms)),
         );
+        // Censors cover both moments, as they cover the capture.
+        let bounds = before.image.bounds();
+        let (before_image, after_image) = (
+            self.censored(&before.image, bounds),
+            self.censored(&after.image, bounds),
+        );
         let image = crate::compare::side_by_side(
-            &before.image,
-            &after.image,
+            &before_image,
+            &after_image,
             area,
             &marks,
             (&captions.0, &captions.1),
@@ -1921,7 +2323,7 @@ impl Session {
     fn annotation(&self, shape: Shape) -> Annotation {
         Annotation {
             shape,
-            color: self.color,
+            color: self.ink(),
             stroke: self.physical_stroke(),
         }
     }
@@ -2170,7 +2572,7 @@ mod tests {
         key(&mut s, 'r');
         s.handle(Input::Mods(SHIFT));
         drag(&mut s, pt(300.0, 200.0), pt(400.0, 240.0));
-        let Shape::Rect { rect } = s.doc().items()[0].shape else {
+        let Shape::Rect { rect, .. } = s.doc().items()[0].shape else {
             panic!()
         };
         assert_eq!((rect.w, rect.h), (100.0, 100.0));
@@ -2854,6 +3256,8 @@ mod tests {
             s.prefs(),
             Prefs {
                 color: 2,
+                custom: theme::PALETTE[5],
+                filled: false,
                 stroke: 4.0,
                 snap: false,
                 framed: false,
@@ -3276,6 +3680,10 @@ mod tests {
         s.handle(Input::PointerMove(pt(250.0, 280.0)));
         let button = Rect::new(200.0, 250.0, 120.0, 60.0);
         assert_eq!(s.hover_target(), Some(button));
+        // The dark area around the box, as the pixels show it.
+        let dark = Rect::new(100.0, 100.0, 600.0, 450.0);
+        s.handle(Input::Key(Key::Tab, NONE));
+        assert_eq!(s.hover_target(), Some(dark));
         s.handle(Input::Key(Key::Tab, NONE));
         assert_eq!(s.hover_target(), Some(page));
         s.handle(Input::Key(Key::Tab, NONE));
@@ -3289,6 +3697,7 @@ mod tests {
         s.handle(Input::PointerMove(pt(260.0, 270.0)));
         assert_eq!(s.hover_target(), Some(button));
         // A click selects what is offered.
+        s.handle(Input::Key(Key::Tab, NONE));
         s.handle(Input::Key(Key::Tab, NONE));
         drag(&mut s, pt(260.0, 270.0), pt(260.0, 270.0));
         assert_eq!(s.selection(), Some(page));
@@ -3479,12 +3888,632 @@ mod tests {
                 at: pt(10.0, 10.0),
                 n: 1,
             },
-            color: 0,
+            color: crate::theme::PALETTE[0],
             stroke: 3.0,
         };
         s.load(Rect::new(100.0, 100.0, 200.0, 100.0), vec![item.clone()]);
         assert_eq!(s.selection(), Some(Rect::new(100.0, 100.0, 200.0, 100.0)));
         assert_eq!(s.doc().items(), [item]);
         assert!(!s.selecting());
+    }
+
+    fn el(x: f32, y: f32, w: f32, h: f32, kind: ElementKind) -> Element {
+        Element {
+            rect: Rect::new(x, y, w, h),
+            kind,
+        }
+    }
+
+    fn plain_with(options: Options) -> Session {
+        Session::new(
+            vec![Frame::now(Image::filled(800, 600, [255, 255, 255, 255]))],
+            Rc::new(Fonts::empty()),
+            Vec::new(),
+            vec![Rect::new(0.0, 0.0, 800.0, 600.0)],
+            options,
+        )
+    }
+
+    /// Oldest first, 1000 ms apart, the last one "now".
+    fn session_of(images: Vec<Image>) -> Session {
+        let n = images.len() as u32;
+        let frames = images
+            .into_iter()
+            .enumerate()
+            .map(|(i, image)| Frame {
+                image: Arc::new(image),
+                age_ms: (n - 1 - i as u32) * 1000,
+            })
+            .collect();
+        Session::new(
+            frames,
+            Rc::new(Fonts::empty()),
+            Vec::new(),
+            vec![Rect::new(0.0, 0.0, 800.0, 600.0)],
+            Options::default(),
+        )
+    }
+
+    fn asks(fx: &[Effect]) -> bool {
+        fx.iter().any(|e| matches!(e, Effect::FindElements(_)))
+    }
+
+    #[test]
+    fn pointing_asks_for_elements_once_per_element() {
+        let mut s = plain(800, 600);
+        s.handle(Input::PointerMove(pt(10.0, 10.0)));
+        let fx = s.handle(Input::PointerMove(pt(150.0, 120.0)));
+        assert!(
+            fx.contains(&Effect::FindElements(pt(150.0, 120.0))),
+            "{fx:?}"
+        );
+        s.handle(Input::Elements {
+            at: s.pointer_for_test(),
+            chain: vec![el(100.0, 100.0, 120.0, 40.0, ElementKind::Control)],
+        });
+        let fx = s.handle(Input::PointerMove(pt(160.0, 125.0)));
+        assert!(!asks(&fx), "inside the same element");
+        let fx = s.handle(Input::PointerMove(pt(400.0, 300.0)));
+        assert!(fx.contains(&Effect::FindElements(pt(400.0, 300.0))));
+    }
+
+    #[test]
+    fn nothing_is_asked_with_snap_off_alt_held_a_selection_or_while_dragging() {
+        let mut off = plain_with(Options {
+            snap: false,
+            ..Options::default()
+        });
+        assert!(!asks(&off.handle(Input::PointerMove(pt(150.0, 120.0)))));
+        let mut alt = plain(800, 600);
+        alt.handle(Input::Mods(Mods {
+            alt: true,
+            ..Mods::default()
+        }));
+        assert!(!asks(&alt.handle(Input::PointerMove(pt(150.0, 120.0)))));
+        let mut chosen = plain(800, 600);
+        drag(&mut chosen, pt(100.0, 100.0), pt(300.0, 300.0));
+        assert!(!asks(&chosen.handle(Input::PointerMove(pt(500.0, 400.0)))));
+        let mut dragging = plain(800, 600);
+        dragging.handle(Input::PointerDown(pt(100.0, 100.0)));
+        assert!(!asks(
+            &dragging.handle(Input::PointerMove(pt(200.0, 200.0)))
+        ));
+    }
+
+    #[test]
+    fn a_shown_element_is_outlined_and_tab_steps_out() {
+        let mut s = plain(800, 600); // white screen, no windows
+        s.screen_mut_for_test()
+            .fill_rect(Rect::new(80.0, 80.0, 300.0, 200.0), [235, 235, 235, 255]);
+        s.screen_mut_for_test()
+            .fill_rect(Rect::new(100.0, 100.0, 120.0, 40.0), [40, 90, 200, 255]);
+        s.handle(Input::PointerMove(pt(150.0, 120.0)));
+        s.handle(Input::Elements {
+            at: s.pointer_for_test(),
+            chain: vec![
+                el(100.0, 100.0, 120.0, 40.0, ElementKind::Control),
+                el(80.0, 80.0, 300.0, 200.0, ElementKind::Container),
+            ],
+        });
+        assert_eq!(s.hover_target(), Some(Rect::new(100.0, 100.0, 120.0, 40.0)));
+        s.handle(Input::Key(Key::Tab, NONE));
+        assert_eq!(s.hover_target(), Some(Rect::new(80.0, 80.0, 300.0, 200.0)));
+    }
+
+    #[test]
+    fn an_element_the_picture_does_not_show_is_ignored() {
+        let mut s = plain(800, 600);
+        s.screen_mut_for_test()
+            .fill_rect(Rect::new(100.0, 100.0, 120.0, 40.0), [40, 90, 200, 255]);
+        s.handle(Input::PointerMove(pt(150.0, 120.0)));
+        // A closed menu: the live window says there is a list here, the
+        // picture shows the button.
+        s.handle(Input::Elements {
+            at: s.pointer_for_test(),
+            chain: vec![el(130.0, 90.0, 200.0, 300.0, ElementKind::Container)],
+        });
+        assert_eq!(s.hover_target(), Some(Rect::new(100.0, 100.0, 120.0, 40.0)));
+    }
+
+    #[test]
+    fn elements_serve_only_the_newest_frame() {
+        // Older frame: a box. Newest: the same box inside a larger panel.
+        // The answer names the panel.
+        let mut older = Image::filled(800, 600, [255, 255, 255, 255]);
+        older.fill_rect(Rect::new(300.0, 200.0, 120.0, 60.0), [20, 20, 20, 255]);
+        let mut newest = older.clone();
+        newest.fill_rect(Rect::new(250.0, 150.0, 300.0, 200.0), [230, 230, 230, 255]);
+        newest.fill_rect(Rect::new(300.0, 200.0, 120.0, 60.0), [20, 20, 20, 255]);
+        let mut s = session_of(vec![older, newest]);
+        let panel = Rect::new(250.0, 150.0, 300.0, 200.0);
+        s.handle(Input::PointerMove(pt(500.0, 330.0))); // on the panel, off the box
+        s.handle(Input::Elements {
+            at: s.pointer_for_test(),
+            chain: vec![el(250.0, 150.0, 300.0, 200.0, ElementKind::Container)],
+        });
+        assert_eq!(s.hover_target(), Some(panel));
+        s.handle(Input::Wheel(1.0)); // back in time: the panel is not there
+        assert_ne!(s.hover_target(), Some(panel));
+        let fx = s.handle(Input::PointerMove(pt(510.0, 330.0)));
+        assert!(!asks(&fx), "nothing asked while rewound");
+        s.handle(Input::Wheel(-1.0));
+        assert_eq!(s.hover_target(), Some(panel));
+    }
+
+    #[test]
+    fn an_answer_for_a_point_left_behind_outlines_only_what_holds_the_pointer() {
+        let mut s = plain(800, 600);
+        s.screen_mut_for_test()
+            .fill_rect(Rect::new(100.0, 100.0, 120.0, 40.0), [40, 90, 200, 255]);
+        s.screen_mut_for_test()
+            .fill_rect(Rect::new(400.0, 300.0, 100.0, 50.0), [200, 60, 60, 255]);
+        s.handle(Input::PointerMove(pt(150.0, 120.0)));
+        s.handle(Input::PointerMove(pt(450.0, 320.0)));
+        s.handle(Input::Elements {
+            at: s.pointer_for_test(),
+            chain: vec![el(100.0, 100.0, 120.0, 40.0, ElementKind::Control)],
+        });
+        assert_eq!(s.hover_target(), Some(Rect::new(400.0, 300.0, 100.0, 50.0)));
+    }
+
+    #[test]
+    fn dragging_prefers_the_edges_of_known_elements() {
+        let mut s = plain(800, 600);
+        // A light box (visible, so it is verified) and a darker, longer line
+        // 6 px right of it: the edge search alone would take the line.
+        s.screen_mut_for_test()
+            .fill_rect(Rect::new(100.0, 100.0, 200.0, 100.0), [200, 200, 200, 255]);
+        s.screen_mut_for_test()
+            .fill_rect(Rect::new(306.0, 60.0, 2.0, 200.0), [20, 20, 20, 255]);
+        s.handle(Input::PointerMove(pt(150.0, 150.0)));
+        s.handle(Input::Elements {
+            at: s.pointer_for_test(),
+            chain: vec![el(100.0, 100.0, 200.0, 100.0, ElementKind::Container)],
+        });
+        drag(&mut s, pt(92.0, 92.0), pt(303.0, 205.0));
+        let sel = s.selection().unwrap();
+        assert_eq!(sel.right(), 300.0, "{sel:?}");
+    }
+
+    fn with_windows(windows: Vec<Rect>) -> Session {
+        Session::new(
+            vec![Frame::now(Image::filled(800, 600, [255, 255, 255, 255]))],
+            Rc::new(Fonts::empty()),
+            windows,
+            vec![Rect::new(0.0, 0.0, 800.0, 600.0)],
+            Options::default(),
+        )
+    }
+
+    #[test]
+    fn another_window_under_the_pointer_is_asked_about() {
+        let front = Rect::new(100.0, 100.0, 300.0, 200.0);
+        let back = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut s = with_windows(vec![front, back]);
+        s.handle(Input::PointerMove(pt(50.0, 50.0)));
+        // The window behind answers with something covering the front one.
+        s.handle(Input::Elements {
+            at: s.pointer_for_test(),
+            chain: vec![el(0.0, 40.0, 800.0, 400.0, ElementKind::Container)],
+        });
+        let fx = s.handle(Input::PointerMove(pt(150.0, 150.0)));
+        assert!(
+            fx.contains(&Effect::FindElements(pt(150.0, 150.0))),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn an_answer_as_large_as_its_window_is_asked_again_further_on() {
+        let window = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut s = with_windows(vec![window]);
+        s.handle(Input::PointerMove(pt(100.0, 100.0)));
+        s.handle(Input::Elements {
+            at: s.pointer_for_test(),
+            chain: vec![el(0.0, 0.0, 800.0, 600.0, ElementKind::Container)],
+        });
+        assert!(
+            !asks(&s.handle(Input::PointerMove(pt(110.0, 100.0)))),
+            "a few pixels on"
+        );
+        assert!(
+            asks(&s.handle(Input::PointerMove(pt(160.0, 100.0)))),
+            "further on"
+        );
+    }
+
+    #[test]
+    fn moving_onto_a_thing_works_out_only_the_thing_itself() {
+        // What encloses it is found only when Tab asks for it: on a large
+        // screen that search takes far longer than a pointer move may.
+        let mut s = plain(800, 600);
+        let panel = Rect::new(50.0, 50.0, 500.0, 300.0);
+        let button = Rect::new(100.0, 100.0, 120.0, 40.0);
+        s.screen_mut_for_test()
+            .fill_rect(panel, [230, 230, 230, 255]);
+        s.screen_mut_for_test()
+            .fill_rect(button, [40, 90, 200, 255]);
+        s.handle(Input::PointerMove(pt(150.0, 120.0)));
+        assert_eq!(s.pixel_steps_for_test(), 1);
+        assert_eq!(s.hover_target(), Some(button));
+        s.handle(Input::Key(Key::Tab, NONE));
+        assert_eq!(s.hover_target(), Some(panel));
+    }
+
+    #[test]
+    fn over_an_open_menu_the_pixels_decide_and_nothing_is_asked() {
+        // A menu open when the screen froze: not a window Windows can be
+        // asked about, and the page behind it must not be outlined.
+        let mut s = plain(800, 600);
+        let menu = Rect::new(300.0, 200.0, 200.0, 150.0);
+        let item = Rect::new(310.0, 210.0, 180.0, 24.0);
+        s.screen_mut_for_test()
+            .fill_rect(menu, [235, 235, 235, 255]);
+        s.screen_mut_for_test().fill_rect(item, [40, 90, 200, 255]);
+        s.set_covers(vec![menu]);
+        s.handle(Input::PointerMove(pt(100.0, 100.0)));
+        s.handle(Input::Elements {
+            at: pt(100.0, 100.0),
+            chain: vec![el(0.0, 0.0, 800.0, 600.0, ElementKind::Document)],
+        });
+        let fx = s.handle(Input::PointerMove(pt(320.0, 220.0)));
+        assert!(!asks(&fx), "{fx:?}");
+        assert_eq!(s.hover_target(), Some(item));
+    }
+
+    #[test]
+    fn an_answer_from_the_window_behind_is_not_used_over_the_one_in_front() {
+        let front = Rect::new(100.0, 100.0, 300.0, 200.0);
+        let back = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut s = with_windows(vec![front, back]);
+        let page = Rect::new(0.0, 40.0, 800.0, 400.0);
+        let button = Rect::new(150.0, 150.0, 100.0, 40.0);
+        s.screen_mut_for_test()
+            .fill_rect(page, [235, 235, 235, 255]);
+        s.screen_mut_for_test()
+            .fill_rect(front, [255, 255, 255, 255]);
+        s.screen_mut_for_test()
+            .fill_rect(button, [40, 90, 200, 255]);
+        s.handle(Input::PointerMove(pt(50.0, 50.0)));
+        s.handle(Input::PointerMove(pt(180.0, 170.0)));
+        // The answer about the window behind arrives late.
+        s.handle(Input::Elements {
+            at: pt(50.0, 50.0),
+            chain: vec![el(0.0, 40.0, 800.0, 400.0, ElementKind::Document)],
+        });
+        assert_eq!(s.hover_target(), Some(button));
+    }
+
+    #[test]
+    fn moving_to_a_sibling_outlines_it_not_the_parent() {
+        let mut s = plain(800, 600);
+        let toolbar = Rect::new(90.0, 90.0, 400.0, 50.0);
+        let a = Rect::new(100.0, 100.0, 80.0, 30.0);
+        let b = Rect::new(200.0, 100.0, 80.0, 30.0);
+        s.screen_mut_for_test()
+            .fill_rect(toolbar, [235, 235, 235, 255]);
+        s.screen_mut_for_test().fill_rect(a, [40, 90, 200, 255]);
+        s.screen_mut_for_test().fill_rect(b, [40, 90, 200, 255]);
+        s.handle(Input::PointerMove(pt(120.0, 110.0)));
+        s.handle(Input::Elements {
+            at: pt(120.0, 110.0),
+            chain: vec![
+                el(100.0, 100.0, 80.0, 30.0, ElementKind::Control),
+                el(90.0, 90.0, 400.0, 50.0, ElementKind::Container),
+            ],
+        });
+        assert_eq!(s.hover_target(), Some(a));
+        // On to the next button, before its own answer comes.
+        s.handle(Input::PointerMove(pt(220.0, 110.0)));
+        assert_eq!(s.hover_target(), Some(b));
+    }
+
+    #[test]
+    fn a_window_that_answers_nothing_is_not_asked_again() {
+        let window = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut s = with_windows(vec![window]);
+        s.handle(Input::PointerMove(pt(100.0, 100.0)));
+        s.handle(Input::Elements {
+            at: pt(100.0, 100.0),
+            chain: Vec::new(),
+        });
+        assert!(!asks(&s.handle(Input::PointerMove(pt(400.0, 300.0)))));
+    }
+
+    #[test]
+    fn seven_picks_the_custom_ink() {
+        let mut s = plain_with(Options {
+            custom: [10, 20, 30],
+            ..Options::default()
+        });
+        key(&mut s, '7');
+        assert_eq!((s.color(), s.ink()), (6, [10, 20, 30]));
+        key(&mut s, '2');
+        assert_eq!(s.ink(), theme::PALETTE[1]);
+    }
+
+    #[test]
+    fn prefs_keep_the_custom_ink() {
+        let s = plain_with(Options {
+            custom: [10, 20, 30],
+            ..Options::default()
+        });
+        assert_eq!(s.prefs().custom, [10, 20, 30]);
+    }
+
+    #[test]
+    fn r_again_switches_the_box_to_filled_and_back() {
+        let mut s = selected();
+        key(&mut s, 'r');
+        assert!(!s.filled());
+        key(&mut s, 'r');
+        assert!(s.filled());
+        drag(&mut s, pt(250.0, 200.0), pt(350.0, 260.0));
+        assert!(matches!(
+            s.doc().items()[0].shape,
+            Shape::Rect { filled: true, .. }
+        ));
+        key(&mut s, 'r');
+        assert!(!s.filled());
+    }
+
+    #[test]
+    fn prefs_keep_the_filled_switch() {
+        let mut s = selected();
+        key(&mut s, 'r');
+        key(&mut s, 'r');
+        assert!(s.prefs().filled);
+        let again = plain_with(Options {
+            filled: true,
+            ..Options::default()
+        });
+        assert!(again.filled());
+    }
+
+    fn ink_cell(s: &Session) -> Rect {
+        let layout = s.strip().unwrap();
+        layout
+            .cells
+            .iter()
+            .find(|(i, _)| *i == StripItem::Color)
+            .map(|(_, r)| *r)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_ink_dot_opens_the_panel_and_a_swatch_sets_the_ink() {
+        let mut s = selected();
+        let dot = ink_cell(&s);
+        drag(&mut s, dot.center(), dot.center());
+        let panel = s.panel().expect("the panel is open");
+        drag(
+            &mut s,
+            panel.swatches[3].center(),
+            panel.swatches[3].center(),
+        );
+        assert_eq!(s.color(), 3);
+        assert!(s.panel().is_some(), "it stays open to try another");
+        drag(&mut s, panel.filled.center(), panel.filled.center());
+        assert!(s.filled());
+        s.handle(Input::Key(Key::Escape, NONE));
+        assert!(s.panel().is_none());
+        assert!(s.selection().is_some(), "Esc closes the panel only");
+        assert!(
+            s.doc().items().is_empty(),
+            "clicks on the panel draw nothing"
+        );
+    }
+
+    #[test]
+    fn the_eyedropper_takes_the_colour_under_the_click_and_draws_nothing() {
+        let mut s = selected();
+        s.screen_mut_for_test()
+            .fill_rect(Rect::new(300.0, 200.0, 40.0, 40.0), [12, 200, 99, 255]);
+        key(&mut s, 'i');
+        assert!(s.picking());
+        drag(&mut s, pt(320.0, 220.0), pt(320.0, 220.0));
+        assert_eq!((s.color(), s.ink()), (6, [12, 200, 99]));
+        assert!(s.doc().items().is_empty() && !s.picking());
+    }
+
+    #[test]
+    fn the_eyedropper_reads_the_frame_shown() {
+        let mut s = recorded();
+        s.handle(Input::Wheel(1.0)); // the frame with the dark box
+        key(&mut s, 'i');
+        drag(&mut s, pt(350.0, 220.0), pt(350.0, 220.0));
+        assert_eq!(s.ink(), [20, 20, 20]);
+    }
+
+    #[test]
+    fn typing_a_hex_code_sets_the_ink() {
+        let mut s = selected();
+        s.handle(Input::Text("#".into()));
+        assert_eq!(s.hex_typed(), Some(""));
+        s.handle(Input::Text("00ff00".into()));
+        s.handle(Input::Key(Key::Enter, NONE));
+        assert_eq!((s.color(), s.ink()), (6, [0, 255, 0]));
+        assert!(s.panel().is_none());
+        assert!(
+            s.selection().is_some(),
+            "Enter set the colour, it did not copy"
+        );
+    }
+
+    #[test]
+    fn an_unfinished_hex_code_changes_nothing() {
+        let mut s = selected();
+        let before = s.ink();
+        s.handle(Input::Text("#".into()));
+        s.handle(Input::Text("00f".into()));
+        s.handle(Input::Key(Key::Escape, NONE));
+        assert_eq!(s.ink(), before);
+        assert!(s.panel().is_none() && s.selection().is_some());
+    }
+
+    #[test]
+    fn letters_of_a_hex_code_do_not_switch_tools() {
+        let mut s = selected();
+        s.handle(Input::Text("#".into()));
+        let fx = s.handle(Input::Key(Key::Char('f'), NONE));
+        assert!(!fx.contains(&Effect::Close));
+        assert_eq!(s.tool(), Tool::Select);
+        assert_eq!(s.selection(), Some(Rect::new(200.0, 150.0, 400.0, 300.0)));
+    }
+
+    #[test]
+    fn a_digit_with_shift_is_not_an_ink() {
+        // `#` is Shift+3 (or AltGr+3): the 3 must not pick the third ink.
+        let mut s = selected();
+        s.handle(Input::Key(Key::Char('3'), SHIFT));
+        assert_eq!(s.color(), 0);
+    }
+
+    fn saved(fx: &[Effect]) -> (Image, Vec<Annotation>, Image) {
+        let (original, items) = fx
+            .iter()
+            .find_map(|e| match e {
+                Effect::Source { original, items } => Some((original.clone(), items.clone())),
+                _ => None,
+            })
+            .expect("a source for the saved file");
+        let image = fx
+            .iter()
+            .find_map(|e| match e {
+                Effect::Save(image) => Some(image.clone()),
+                _ => None,
+            })
+            .expect("a saved picture");
+        (original, items, image)
+    }
+
+    #[test]
+    fn a_saved_capture_keeps_no_trace_of_what_was_censored() {
+        let mut s = selected(); // 400x300 at (200,150)
+        s.screen_mut_for_test()
+            .fill_rect(Rect::new(250.0, 200.0, 100.0, 40.0), [200, 30, 30, 255]); // the secret
+        key(&mut s, 'r');
+        key(&mut s, 'r'); // filled
+        drag(&mut s, pt(240.0, 190.0), pt(360.0, 250.0));
+        key(&mut s, 'a');
+        drag(&mut s, pt(450.0, 400.0), pt(500.0, 420.0)); // kept editable
+        let fx = s.handle(Input::Key(Key::Char('s'), CTRL));
+        let (original, items, _) = saved(&fx);
+        for y in 50..90 {
+            for x in 50..150 {
+                assert_ne!(&original.pixel(x, y)[..3], &[200, 30, 30], "{x},{y}");
+            }
+        }
+        assert_eq!(items.len(), 1);
+        assert!(matches!(items[0].shape, Shape::Arrow { .. }));
+    }
+
+    #[test]
+    fn a_saved_capture_keeps_a_blur_as_blurred_as_the_picture() {
+        let mut s = selected();
+        for x in (250..350).step_by(4) {
+            s.screen_mut_for_test()
+                .fill_rect(Rect::new(x as f32, 200.0, 2.0, 40.0), [20, 20, 20, 255]);
+        }
+        key(&mut s, 'b');
+        drag(&mut s, pt(240.0, 190.0), pt(360.0, 250.0));
+        let fx = s.handle(Input::Key(Key::Char('s'), CTRL));
+        let (original, items, picture) = saved(&fx);
+        assert!(items.is_empty(), "{items:?}");
+        for y in 40..100 {
+            for x in 40..160 {
+                assert_eq!(original.pixel(x, y), picture.pixel(x, y), "{x},{y}");
+            }
+        }
+    }
+
+    fn filled_box_over(s: &mut Session, from: Point, to: Point) {
+        key(s, 'r');
+        key(s, 'r');
+        drag(s, from, to);
+    }
+
+    // I3
+    #[test]
+    fn a_double_click_on_the_panel_does_nothing_more() {
+        let mut s = selected();
+        let dot = ink_cell(&s);
+        drag(&mut s, dot.center(), dot.center());
+        let panel = s.panel().unwrap();
+        let fx = s.handle(Input::DoubleClick(panel.swatches[2].center()));
+        assert!(fx.is_empty(), "{fx:?}");
+        key(&mut s, 'i');
+        let fx = s.handle(Input::DoubleClick(pt(300.0, 300.0)));
+        assert!(fx.is_empty(), "{fx:?}");
+    }
+
+    // I4
+    #[test]
+    fn a_right_click_closes_the_panel_and_the_eyedropper_first() {
+        let mut s = selected();
+        let dot = ink_cell(&s);
+        drag(&mut s, dot.center(), dot.center());
+        let fx = s.handle(Input::SecondaryDown);
+        assert!(!fx.contains(&Effect::Close));
+        assert!(s.panel().is_none() && s.selection().is_some());
+        s.handle(Input::Text("#".into()));
+        s.handle(Input::SecondaryDown);
+        assert!(s.hex_typed().is_none() && s.selection().is_some());
+        key(&mut s, 'i');
+        s.handle(Input::SecondaryDown);
+        assert!(!s.picking() && s.selection().is_some());
+    }
+
+    // I5
+    #[test]
+    fn copied_text_is_read_from_the_picture_as_it_is_censored() {
+        let mut s = selected(); // 400x300 at (200,150)
+        s.screen_mut_for_test()
+            .fill_rect(Rect::new(250.0, 200.0, 100.0, 40.0), [20, 20, 20, 255]);
+        filled_box_over(&mut s, pt(240.0, 190.0), pt(360.0, 250.0));
+        let fx = key(&mut s, 'x');
+        let Some(Effect::ExtractText(image)) = fx.first() else {
+            panic!("{fx:?}");
+        };
+        // The box is the ink (red by default), the dark secret is gone.
+        assert_eq!(&image.pixel(100, 70)[..3], &theme::PALETTE[0]);
+    }
+
+    // I6
+    #[test]
+    fn the_before_after_picture_keeps_censors() {
+        let blank = Image::filled(800, 600, [255, 255, 255, 255]);
+        let mut secret = blank.clone();
+        secret.fill_rect(Rect::new(300.0, 200.0, 120.0, 60.0), [20, 20, 20, 255]);
+        let mut s = session_of(vec![blank, secret]);
+        drag(&mut s, pt(250.0, 150.0), pt(500.0, 320.0));
+        filled_box_over(&mut s, pt(290.0, 190.0), pt(430.0, 270.0));
+        let fx = key(&mut s, 'j');
+        let Some(Effect::Copy(image)) = fx.first() else {
+            panic!("{fx:?}");
+        };
+        let dark = image
+            .rgba
+            .chunks_exact(4)
+            .filter(|p| p[..3] == [20, 20, 20])
+            .count();
+        assert_eq!(dark, 0, "the secret shows in the before/after picture");
+    }
+
+    // I7
+    #[test]
+    fn drawings_beneath_a_censor_do_not_stay_in_the_saved_file() {
+        let mut s = selected();
+        key(&mut s, 'a');
+        drag(&mut s, pt(250.0, 200.0), pt(350.0, 230.0)); // under the box
+        filled_box_over(&mut s, pt(240.0, 190.0), pt(360.0, 250.0));
+        key(&mut s, 'a');
+        drag(&mut s, pt(450.0, 400.0), pt(500.0, 420.0)); // after it
+        let fx = s.handle(Input::Key(Key::Char('s'), CTRL));
+        let (original, items, _) = saved(&fx);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(matches!(items[0].shape, Shape::Arrow { from, .. } if from.x > 200.0));
+        // The box is burned in, covering the first arrow.
+        assert_eq!(&original.pixel(100, 60)[..3], &theme::PALETTE[0]);
     }
 }

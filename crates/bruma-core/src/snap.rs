@@ -16,16 +16,21 @@ const SAME: i32 = 10;
 /// A step between neighbours larger than this is an edge.
 const EDGE: i32 = 28;
 /// Nothing smaller than this on a side counts as an element.
-const MIN_SIDE: f32 = 12.0;
+pub(crate) const MIN_SIDE: f32 = 12.0;
 /// A flat region covering more of the screen than this is background.
 const MAX_SHARE: f32 = 0.45;
 /// Inside a window, a flat region this close to the whole window is the
 /// window itself, which is selected as a window.
 const WHOLE: f32 = 0.97;
+/// How far a flat area may drift from the colour it started from, step by
+/// gentle step (a gradient), and still be one area.
+const DRIFT: i32 = 48;
+/// The largest step between neighbours that a gradient takes.
+const GENTLE: i32 = 3;
 /// How far the search for the border of a busy element reaches.
 const REACH: i32 = 1400;
 
-fn near(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn near(a: &[u8], b: &[u8]) -> bool {
     (a[0] as i32 - b[0] as i32).abs() <= SAME
         && (a[1] as i32 - b[1] as i32).abs() <= SAME
         && (a[2] as i32 - b[2] as i32).abs() <= SAME
@@ -37,7 +42,7 @@ fn steps(a: &[u8], b: &[u8]) -> bool {
         || (a[2] as i32 - b[2] as i32).abs() > EDGE
 }
 
-fn px(image: &Image, x: i32, y: i32) -> &[u8] {
+pub(crate) fn px(image: &Image, x: i32, y: i32) -> &[u8] {
     let i = (y as usize * image.width as usize + x as usize) * 4;
     &image.rgba[i..i + 4]
 }
@@ -91,21 +96,35 @@ pub fn flat_region(image: &Image, p: Point, within: Option<Rect>) -> Option<Rect
         Some(_) => (area * WHOLE) as usize,
         None => (w as f32 * h as f32 * MAX_SHARE) as usize,
     };
-    let mut seen = vec![false; (w * h) as usize];
-    let mut stack = vec![(sx, sy)];
+    // A pixel belongs when it is the same colour as the neighbour that
+    // reached it and has not drifted far from the seed.
+    let fits = |x: i32, y: i32, fx: i32, fy: i32| {
+        let c = px(image, x, y);
+        let n = px(image, fx, fy);
+        // The seed's own colour, the common case, is decided at once.
+        // Beyond it only very gentle steps lead on (a gradient): a soft
+        // one-pixel edge steps further and stops the area there.
+        near(c, &seed)
+            || ((0..3).all(|i| (c[i] as i32 - n[i] as i32).abs() <= GENTLE)
+                && (0..3).all(|i| (c[i] as i32 - seed[i] as i32).abs() <= DRIFT))
+    };
+    // The mask covers only the area searched (the window), not the desktop.
+    let bw = bx1 - bx0;
+    let mut seen = vec![false; (bw * (by1 - by0)) as usize];
+    let mut stack = vec![(sx, sy, sx, sy)];
     let (mut x0, mut y0, mut x1, mut y1) = (sx, sy, sx, sy);
     let mut count = 0usize;
-    while let Some((x, y)) = stack.pop() {
-        let at = |x: i32| (y * w + x) as usize;
-        if seen[at(x)] || !near(px(image, x, y), &seed) {
+    while let Some((x, y, fx, fy)) = stack.pop() {
+        let at = |x: i32| ((y - by0) * bw + (x - bx0)) as usize;
+        if seen[at(x)] || !fits(x, y, fx, fy) {
             continue;
         }
         // Fill the whole run of matching pixels on this row.
         let (mut l, mut r) = (x, x);
-        while l > bx0 && !seen[at(l - 1)] && near(px(image, l - 1, y), &seed) {
+        while l > bx0 && !seen[at(l - 1)] && fits(l - 1, y, l, y) {
             l -= 1;
         }
-        while r + 1 < bx1 && !seen[at(r + 1)] && near(px(image, r + 1, y), &seed) {
+        while r + 1 < bx1 && !seen[at(r + 1)] && fits(r + 1, y, r, y) {
             r += 1;
         }
         seen[at(l)..=at(r)].fill(true);
@@ -121,9 +140,9 @@ pub fn flat_region(image: &Image, p: Point, within: Option<Rect>) -> Option<Rect
             }
             let mut inside = false;
             for nx in l..=r {
-                let open = !seen[(ny * w + nx) as usize] && near(px(image, nx, ny), &seed);
+                let open = !seen[((ny - by0) * bw + (nx - bx0)) as usize] && fits(nx, ny, nx, y);
                 if open && !inside {
-                    stack.push((nx, ny));
+                    stack.push((nx, ny, nx, y));
                 }
                 inside = open;
             }
@@ -144,15 +163,21 @@ pub fn flat_region(image: &Image, p: Point, within: Option<Rect>) -> Option<Rect
     (rect.w >= MIN_SIDE && rect.h >= MIN_SIDE).then_some(rect)
 }
 
-/// Whether column `x` is one flat colour from row `y0` to `y1` (inclusive).
+/// Whether column `x` is calm from row `y0` to `y1` (inclusive): one
+/// colour, or two meeting once (where a shadow begins, or two flat areas
+/// meet). Busy content changes colour again and again along any line.
 fn column_is_flat(image: &Image, x: i32, y0: i32, y1: i32) -> bool {
-    let first = px(image, x, y0);
-    (y0 + 1..=y1).all(|y| near(px(image, x, y), first))
+    (y0 + 1..=y1)
+        .filter(|&y| !near(px(image, x, y), px(image, x, y - 1)))
+        .nth(1)
+        .is_none()
 }
 
 fn row_is_flat(image: &Image, y: i32, x0: i32, x1: i32) -> bool {
-    let first = px(image, x0, y);
-    (x0 + 1..=x1).all(|x| near(px(image, x, y), first))
+    (x0 + 1..=x1)
+        .filter(|&x| !near(px(image, x, y), px(image, x - 1, y)))
+        .nth(1)
+        .is_none()
 }
 
 /// The box around busy content at `p`: a photo, a chart, a card full of text.
@@ -208,6 +233,62 @@ pub fn busy_box(image: &Image, p: Point) -> Option<Rect> {
 /// is the window under it, if any.
 pub fn element_at(image: &Image, p: Point, within: Option<Rect>) -> Option<Rect> {
     flat_region(image, p, within).or_else(|| busy_box(image, p))
+}
+
+/// How many enclosing areas [`pixel_chain`] looks for at most.
+const CHAIN: usize = 6;
+
+/// Everything the pixels show around `p`, smallest first: the element at
+/// `p`, then the area enclosing it, and the one enclosing that. An
+/// enclosing area is the flat area just outside the last one, on the
+/// colour found most often around it.
+pub fn pixel_chain(image: &Image, p: Point, within: Option<Rect>) -> Vec<Rect> {
+    let Some(first) = element_at(image, p, within) else {
+        return Vec::new();
+    };
+    let mut chain = vec![first];
+    chain.extend(enclosing(image, first, within));
+    chain
+}
+
+/// The areas enclosing `first`, smallest first, `first` itself left out.
+pub fn enclosing(image: &Image, first: Rect, within: Option<Rect>) -> Vec<Rect> {
+    let bounds = image.bounds();
+    let mut chain = vec![first];
+    while chain.len() < CHAIN {
+        let last = chain[chain.len() - 1];
+        let (cx, cy) = (last.x + last.w / 2.0, last.y + last.h / 2.0);
+        let around: Vec<Point> = [
+            Point::new(last.x - 2.0, cy),
+            Point::new(last.right() + 1.0, cy),
+            Point::new(cx, last.y - 2.0),
+            Point::new(cx, last.bottom() + 1.0),
+        ]
+        .into_iter()
+        .filter(|q| bounds.contains(*q))
+        .collect();
+        // The colour most of the points around share.
+        let colour = |q: &Point| px(image, q.x as i32, q.y as i32);
+        let Some(seed) = around
+            .iter()
+            .max_by_key(|q| around.iter().filter(|o| near(colour(o), colour(q))).count())
+        else {
+            break;
+        };
+        let Some(next) = flat_region(image, *seed, within) else {
+            break;
+        };
+        let holds = next.x <= last.x
+            && next.y <= last.y
+            && next.right() >= last.right()
+            && next.bottom() >= last.bottom();
+        if !holds || crate::elements::alike(&next, &last) {
+            break;
+        }
+        chain.push(next);
+    }
+    chain.remove(0);
+    chain
 }
 
 /// How many of the rows `y0..y1` have an edge between columns `b - 1` and `b`.
@@ -499,5 +580,122 @@ mod tests {
         assert_eq!(snap_x(&img, 0.0, 0.0, 400.0, 8.0), 0.0);
         assert_eq!(snap_x(&img, 600.0, 0.0, 400.0, 8.0), 600.0);
         assert_eq!(snap_y(&img, 400.0, -50.0, 900.0, 8.0), 400.0);
+    }
+
+    #[test]
+    fn a_gentle_gradient_is_one_area() {
+        // Panel at (100,80) 300x200, top (200,200,200) to bottom (170,170,170), on white.
+        let mut img = page();
+        for y in 80..280u32 {
+            let v = (200 - (y - 80) * 30 / 199) as u8;
+            img.fill_rect(Rect::new(100.0, y as f32, 300.0, 1.0), [v, v, v, 255]);
+        }
+        assert_eq!(
+            element_at(&img, Point::new(250.0, 180.0), None),
+            Some(Rect::new(100.0, 80.0, 300.0, 200.0))
+        );
+    }
+
+    #[test]
+    fn a_busy_card_ends_where_its_shadow_begins() {
+        // Grey page (240), card (100,80) 200x120 full of noise, a 6 px shadow
+        // below and to the right going from 200 to 238.
+        let mut img = Image::filled(600, 400, [240, 240, 240, 255]);
+        for i in 0..6u32 {
+            let v = (200 + i * 7) as u8;
+            img.fill_rect(
+                Rect::new(106.0 + i as f32, 200.0 + i as f32, 200.0, 1.0),
+                [v, v, v, 255],
+            );
+            img.fill_rect(
+                Rect::new(300.0 + i as f32, 86.0 + i as f32, 1.0, 120.0),
+                [v, v, v, 255],
+            );
+        }
+        noise(&mut img, Rect::new(100.0, 80.0, 200.0, 120.0));
+        assert_eq!(
+            element_at(&img, Point::new(200.0, 140.0), None),
+            Some(Rect::new(100.0, 80.0, 200.0, 120.0))
+        );
+    }
+
+    #[test]
+    fn an_anti_aliased_edge_leaves_no_gap() {
+        // A dark box whose border pixels are half-way grey.
+        let mut img = page();
+        img.fill_rect(Rect::new(99.0, 79.0, 202.0, 122.0), [142, 142, 142, 255]);
+        img.fill_rect(Rect::new(100.0, 80.0, 200.0, 120.0), DARK);
+        let found = element_at(&img, Point::new(200.0, 140.0), None).unwrap();
+        assert!(
+            crate::elements::alike(&found, &Rect::new(100.0, 80.0, 200.0, 120.0)),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn nested_boxes_make_a_chain() {
+        let mut img = page();
+        img.fill_rect(Rect::new(50.0, 50.0, 500.0, 300.0), [230, 230, 230, 255]);
+        img.fill_rect(Rect::new(100.0, 100.0, 120.0, 40.0), [40, 90, 200, 255]);
+        let window = Some(img.bounds());
+        assert_eq!(
+            pixel_chain(&img, Point::new(150.0, 120.0), window),
+            vec![
+                Rect::new(100.0, 100.0, 120.0, 40.0),
+                Rect::new(50.0, 50.0, 500.0, 300.0)
+            ]
+        );
+        assert_eq!(
+            pixel_chain(&img, Point::new(400.0, 300.0), window),
+            vec![Rect::new(50.0, 50.0, 500.0, 300.0)]
+        );
+    }
+
+    #[test]
+    fn rounded_corners_give_the_bounding_box() {
+        // A 200x120 card at (100,80) with 12 px rounded corners, on grey.
+        let mut img = Image::filled(600, 400, [240, 240, 240, 255]);
+        for y in 80..200u32 {
+            for x in 100..300u32 {
+                // Distance to the inner rectangle whose corners are the arc centres.
+                let cx = (x as f32 + 0.5).clamp(112.0, 288.0);
+                let cy = (y as f32 + 0.5).clamp(92.0, 188.0);
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                if dx * dx + dy * dy <= 144.0 {
+                    img.set_pixel(x, y, [255, 255, 255, 255]);
+                }
+            }
+        }
+        assert_eq!(
+            element_at(&img, Point::new(200.0, 140.0), None),
+            Some(Rect::new(100.0, 80.0, 200.0, 120.0))
+        );
+    }
+
+    #[test]
+    fn soft_edges_do_not_join_neighbouring_areas() {
+        // An area of `inner` with a one-pixel edge of `edge` on `outer`, as
+        // scaled screens and rounded corners draw it, inside a window.
+        let case = |outer: u8, edge: u8, inner: u8, rect: Rect| {
+            let mut img = Image::filled(600, 400, [outer, outer, outer, 255]);
+            img.fill_rect(
+                Rect::new(rect.x - 1.0, rect.y - 1.0, rect.w + 2.0, rect.h + 2.0),
+                [edge, edge, edge, 255],
+            );
+            img.fill_rect(rect, [inner, inner, inner, 255]);
+            let window = Some(img.bounds());
+            let p = Point::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+            let found = flat_region(&img, p, window);
+            assert!(
+                found.is_some_and(|f| crate::elements::alike(&f, &rect)),
+                "outer {outer} edge {edge} inner {inner}: {found:?}"
+            );
+        };
+        let card = Rect::new(100.0, 80.0, 200.0, 120.0);
+        let button = Rect::new(20.0, 8.0, 90.0, 32.0);
+        case(240, 248, 255, card);
+        case(230, 240, 250, card);
+        case(235, 225, 215, button);
+        case(243, 234, 225, button);
     }
 }

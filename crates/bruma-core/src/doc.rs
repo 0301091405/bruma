@@ -14,9 +14,12 @@ pub enum Shape {
     },
     Rect {
         rect: Rect,
+        /// Painted solid: nothing beneath shows.
+        filled: bool,
     },
     Ellipse {
         rect: Rect,
+        filled: bool,
     },
     Pen {
         points: Vec<Point>,
@@ -52,10 +55,19 @@ pub enum Shape {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Annotation {
     pub shape: Shape,
-    /// Index into [`crate::theme::PALETTE`].
-    pub color: u8,
+    /// The ink, red, green and blue.
+    pub color: [u8; 3],
     /// Stroke width in physical pixels.
     pub stroke: f32,
+}
+
+/// Whether a drawing hides what is beneath it on purpose: a blur, or a
+/// filled shape. A saved capture keeps nothing such a drawing hides.
+pub fn is_censor(shape: &Shape) -> bool {
+    matches!(
+        shape,
+        Shape::Blur { .. } | Shape::Rect { filled: true, .. } | Shape::Ellipse { filled: true, .. }
+    )
 }
 
 /// Radius of a step marker for a given stroke width.
@@ -101,8 +113,8 @@ impl Annotation {
                 *from = from.offset(dx, dy);
                 *to = to.offset(dx, dy);
             }
-            Shape::Rect { rect }
-            | Shape::Ellipse { rect }
+            Shape::Rect { rect, .. }
+            | Shape::Ellipse { rect, .. }
             | Shape::Blur { rect }
             | Shape::Focus { rect } => {
                 *rect = rect.translate(dx, dy);
@@ -125,7 +137,7 @@ impl Annotation {
             }
             Shape::Line { from, to } => Rect::from_points(*from, *to).inflate(half),
             Shape::Measure { from, to } => Rect::from_points(*from, *to).inflate(half + 14.0),
-            Shape::Rect { rect } | Shape::Ellipse { rect } => rect.inflate(half),
+            Shape::Rect { rect, .. } | Shape::Ellipse { rect, .. } => rect.inflate(half),
             Shape::Blur { rect } | Shape::Focus { rect } => *rect,
             Shape::Pen { points } => points_bounds(points).inflate(half),
             Shape::Marker { points } => {
@@ -146,10 +158,10 @@ impl Annotation {
             Shape::Arrow { from, to } | Shape::Line { from, to } | Shape::Measure { from, to } => {
                 distance_to_segment(p, *from, *to) <= reach
             }
-            Shape::Rect { rect } => {
-                rect.inflate(reach).contains(p) && !rect.inflate(-reach).contains(p)
+            Shape::Rect { rect, filled } => {
+                rect.inflate(reach).contains(p) && (*filled || !rect.inflate(-reach).contains(p))
             }
-            Shape::Ellipse { rect } => {
+            Shape::Ellipse { rect, .. } => {
                 if rect.is_empty() {
                     return false;
                 }
@@ -192,10 +204,16 @@ pub fn serialize(items: &[Annotation]) -> String {
             Shape::Measure { from, to } => {
                 ("measure", numbers(&[from.x, from.y, to.x, to.y]), None)
             }
-            Shape::Rect { rect } => ("rect", numbers(&[rect.x, rect.y, rect.w, rect.h]), None),
-            Shape::Ellipse { rect } => {
-                ("ellipse", numbers(&[rect.x, rect.y, rect.w, rect.h]), None)
-            }
+            Shape::Rect { rect, filled } => (
+                if *filled { "rectfill" } else { "rect" },
+                numbers(&[rect.x, rect.y, rect.w, rect.h]),
+                None,
+            ),
+            Shape::Ellipse { rect, filled } => (
+                if *filled { "ellipsefill" } else { "ellipse" },
+                numbers(&[rect.x, rect.y, rect.w, rect.h]),
+                None,
+            ),
             Shape::Blur { rect } => ("blur", numbers(&[rect.x, rect.y, rect.w, rect.h]), None),
             Shape::Focus { rect } => ("focus", numbers(&[rect.x, rect.y, rect.w, rect.h]), None),
             Shape::Pen { points } | Shape::Marker { points } => {
@@ -222,7 +240,11 @@ pub fn serialize(items: &[Annotation]) -> String {
             }
             Shape::Step { at, n } => ("step", numbers(&[at.x, at.y, *n as f32]), None),
         };
-        out.push_str(&format!("{kind} {} {} {data}", item.color, item.stroke));
+        let [r, g, b] = item.color;
+        out.push_str(&format!(
+            "{kind} #{r:02x}{g:02x}{b:02x} {} {data}",
+            item.stroke
+        ));
         if let Some(text) = tail {
             out.push_str(" |");
             out.push_str(&text);
@@ -245,7 +267,15 @@ fn parse_line(line: &str) -> Option<Annotation> {
     };
     let mut words = head.split_whitespace();
     let kind = words.next()?;
-    let color: u8 = words.next()?.parse().ok()?;
+    // `#rrggbb`; files from before any colour could be used hold a number
+    // into the palette.
+    let color = match words.next()? {
+        hex if hex.starts_with('#') && hex.len() == 7 => {
+            let byte = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
+            [byte(1)?, byte(3)?, byte(5)?]
+        }
+        index => crate::theme::ink(index.parse().ok()?),
+    };
     let stroke: f32 = words.next()?.parse().ok()?;
     let v: Vec<f32> = words.map(|w| w.parse().ok()).collect::<Option<_>>()?;
     let point = |i: usize| Some(Point::new(*v.get(i)?, *v.get(i + 1)?));
@@ -263,8 +293,14 @@ fn parse_line(line: &str) -> Option<Annotation> {
             from: point(0)?,
             to: point(2)?,
         },
-        "rect" => Shape::Rect { rect: rect()? },
-        "ellipse" => Shape::Ellipse { rect: rect()? },
+        "rect" | "rectfill" => Shape::Rect {
+            rect: rect()?,
+            filled: kind == "rectfill",
+        },
+        "ellipse" | "ellipsefill" => Shape::Ellipse {
+            rect: rect()?,
+            filled: kind == "ellipsefill",
+        },
         "blur" => Shape::Blur { rect: rect()? },
         "focus" => Shape::Focus { rect: rect()? },
         "pen" | "marker" => {
@@ -417,7 +453,7 @@ mod tests {
                 from: Point::new(x0, y0),
                 to: Point::new(x1, y1),
             },
-            color: 0,
+            color: crate::theme::PALETTE[0],
             stroke: 2.0,
         }
     }
@@ -488,8 +524,9 @@ mod tests {
         let a = Annotation {
             shape: Shape::Rect {
                 rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+                filled: false,
             },
-            color: 0,
+            color: crate::theme::PALETTE[0],
             stroke: 2.0,
         };
         assert!(a.hit(Point::new(1.0, 50.0), 3.0));
@@ -515,7 +552,7 @@ mod tests {
                     at: Point::new(0.0, 0.0),
                     n: 1,
                 },
-                color: 0,
+                color: crate::theme::PALETTE[0],
                 stroke: 3.0,
             })
         });
@@ -539,8 +576,14 @@ mod tests {
                 from: p(5.0, 5.0),
                 to: p(105.0, 5.0),
             },
-            Shape::Rect { rect: r },
-            Shape::Ellipse { rect: r },
+            Shape::Rect {
+                rect: r,
+                filled: false,
+            },
+            Shape::Ellipse {
+                rect: r,
+                filled: true,
+            },
             Shape::Blur { rect: r },
             Shape::Focus { rect: r },
             Shape::Pen {
@@ -565,7 +608,7 @@ mod tests {
             .enumerate()
             .map(|(i, shape)| Annotation {
                 shape,
-                color: (i % 6) as u8,
+                color: crate::theme::PALETTE[i % 6],
                 stroke: 1.5 + i as f32,
             })
             .collect();
@@ -585,7 +628,7 @@ mod tests {
             shape: Shape::Pen {
                 points: vec![Point::new(0.0, 0.0), Point::new(5.0, 5.0)],
             },
-            color: 0,
+            color: crate::theme::PALETTE[0],
             stroke: 1.0,
         };
         a.translate(10.0, -2.0);
@@ -595,5 +638,56 @@ mod tests {
                 points: vec![Point::new(10.0, -2.0), Point::new(15.0, 3.0)]
             }
         );
+    }
+
+    #[test]
+    fn colours_are_kept_as_written_and_old_numbers_still_read() {
+        let item = Annotation {
+            shape: Shape::Rect {
+                rect: Rect::new(1.0, 2.0, 30.0, 40.0),
+                filled: false,
+            },
+            color: [0x12, 0xab, 0xef],
+            stroke: 3.0,
+        };
+        let text = serialize(std::slice::from_ref(&item));
+        assert!(text.contains("#12abef"), "{text}");
+        assert_eq!(parse(&text), vec![item]);
+        let old = parse("rect 2 3 1 2 30 40\n");
+        assert_eq!(old[0].color, crate::theme::PALETTE[2]);
+    }
+
+    #[test]
+    fn filled_shapes_are_censors_and_outlines_are_not() {
+        let r = Rect::new(0.0, 0.0, 9.0, 9.0);
+        assert!(is_censor(&Shape::Rect {
+            rect: r,
+            filled: true
+        }));
+        assert!(is_censor(&Shape::Ellipse {
+            rect: r,
+            filled: true
+        }));
+        assert!(!is_censor(&Shape::Rect {
+            rect: r,
+            filled: false
+        }));
+        assert!(is_censor(&Shape::Blur { rect: r }));
+        assert!(!is_censor(&Shape::Focus { rect: r }));
+    }
+
+    #[test]
+    fn filled_shapes_are_kept_as_written() {
+        let item = Annotation {
+            shape: Shape::Ellipse {
+                rect: Rect::new(1.0, 2.0, 30.0, 40.0),
+                filled: true,
+            },
+            color: [1, 2, 3],
+            stroke: 3.0,
+        };
+        let text = serialize(std::slice::from_ref(&item));
+        assert!(text.starts_with("ellipsefill"), "{text}");
+        assert_eq!(parse(&text), vec![item]);
     }
 }

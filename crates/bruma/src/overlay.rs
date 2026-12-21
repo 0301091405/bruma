@@ -48,6 +48,11 @@ pub struct Overlay {
     shown_at: Option<u64>,
     /// When the GIF's playback last moved on.
     ticked: Instant,
+    /// The windows of the desktop when the screen was frozen, front-most
+    /// first, in desktop coordinates, with their handles: where to ask what
+    /// is under the pointer. Empty for a capture opened again later, whose
+    /// windows have moved on.
+    handles: Vec<(Rect, isize)>,
 }
 
 /// A capture just copied, kept a little while so that it can be opened
@@ -185,7 +190,10 @@ impl Overlay {
             .unwrap_or_default();
 
         let local = |r: Rect| r.translate(-origin.0 as f32, -origin.1 as f32);
-        let (windows, panes) = platform::windows_and_panes();
+        let desktop = platform::windows_and_panes();
+        let (windows, panes) = (desktop.windows, desktop.panes);
+        let handles: Vec<(Rect, isize)> = windows.iter().copied().zip(desktop.handles).collect();
+        let covers: Vec<Rect> = desktop.covers.into_iter().map(local).collect();
         let windows = windows.into_iter().map(local).collect();
         let panes: Vec<(Rect, Rect)> = panes
             .into_iter()
@@ -235,11 +243,24 @@ impl Overlay {
             Self::options(config, prefs, scale, config.quick),
         );
         session.set_panes(panes);
+        session.set_covers(covers);
         // Build the dimmed screen and the glass on another core while the
         // window is being made.
         let (newest, index) = (session.present(), session.frame_index());
         let layers = Self::prepare_layers(newest, index, scale);
-        Self::show(event_loop, session, origin, size, started, layers, shell)
+        let mut overlay = Self::show(event_loop, session, origin, size, started, layers, shell)?;
+        overlay.handles = handles;
+        Ok(overlay)
+    }
+
+    /// Desktop coordinates of the overlay's top-left pixel.
+    pub fn origin(&self) -> (i32, i32) {
+        self.origin
+    }
+
+    /// The windows to ask about what is under the pointer (see the field).
+    pub fn handles(&self) -> &[(Rect, isize)] {
+        &self.handles
     }
 
     /// Builds the dimmed screen and the glass on another core, at the
@@ -278,6 +299,8 @@ impl Overlay {
         Options {
             scale,
             color: prefs.map_or(config.color_index(), |p| p.color),
+            custom: prefs.map_or(bruma_core::theme::PALETTE[5], |p| p.custom),
+            filled: prefs.is_some_and(|p| p.filled),
             stroke: prefs.map_or(config.stroke, |p| p.stroke),
             snap: prefs.map_or(config.snap, |p| p.snap),
             framed: prefs.is_some_and(|p| p.framed),
@@ -524,6 +547,7 @@ impl Overlay {
             clip: None,
             shown_at: None,
             ticked: Instant::now(),
+            handles: Vec::new(),
         };
         // Draw the first picture while the window is still hidden, so that
         // once it shows there is only the copy to the screen left to do.
@@ -740,7 +764,9 @@ impl Overlay {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let mut effects = Vec::new();
                 if let Some(key) = key(&event.key_without_modifiers()) {
-                    effects.extend(self.session.handle(Input::Key(key, self.mods)));
+                    if sends_key(&key, event.text.as_deref()) {
+                        effects.extend(self.session.handle(Input::Key(key, self.mods)));
+                    }
                 }
                 if let Some(text) = &event.text {
                     if !self.mods.ctrl && !effects.contains(&Effect::Close) {
@@ -779,4 +805,30 @@ fn key(key: &WinitKey) -> Option<Key> {
         WinitKey::Character(s) => Key::Char(s.chars().next()?.to_lowercase().next()?),
         _ => return None,
     })
+}
+
+/// Whether a key press reaches the session as a key. A digit that types
+/// another character (`#` is Shift+3, or AltGr+3, and Windows reports AltGr
+/// without modifiers) is that character only.
+fn sends_key(key: &Key, text: Option<&str>) -> bool {
+    match (key, text) {
+        (Key::Char(c), Some(text)) if c.is_ascii_digit() => text.starts_with(*c),
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_digit_typed_as_another_character_is_not_a_key() {
+        // `#` on a Turkish keyboard is AltGr+3, and AltGr arrives with no
+        // modifiers: the 3 must not reach the session as a key.
+        assert!(!sends_key(&Key::Char('3'), Some("#")));
+        assert!(sends_key(&Key::Char('3'), Some("3")));
+        assert!(sends_key(&Key::Char('3'), None));
+        assert!(sends_key(&Key::Char('a'), Some("A")));
+        assert!(sends_key(&Key::Enter, Some("\r")));
+    }
 }

@@ -170,6 +170,12 @@ impl Tape {
         self.forget(at);
     }
 
+    /// Lets go of changes older than the time kept when nothing new comes:
+    /// on a still screen they would otherwise wait for the next change.
+    pub fn expire(&mut self, now: u64) {
+        self.forget(now);
+    }
+
     /// Folds changes older than the time kept, or over the budget, into the
     /// base picture.
     fn forget(&mut self, now: u64) {
@@ -702,5 +708,22 @@ mod tests {
         let mut cursor = Cursor::default();
         clip.seek(&mut cursor, 600);
         assert_eq!(clip.picture(&cursor).pixel(1, 1)[0], 255);
+    }
+
+    #[test]
+    fn on_a_still_screen_old_changes_still_fold_away() {
+        let (w, h) = (10, 10);
+        let mut s = screen(w, h, 0);
+        let mut tape = Tape::new(&s, w, h, 0, 1000, usize::MAX);
+        paint(&mut s, w, Area::new(0, 0, 10, 10), [90; 3]);
+        tape.record(&s, &[Area::new(0, 0, 10, 10)], 500);
+        assert_eq!(tape.changes.len(), 1);
+        // Nothing changes after that; the change still goes once too old.
+        tape.expire(1200);
+        assert_eq!(tape.changes.len(), 1, "not yet");
+        tape.expire(1600);
+        assert_eq!(tape.changes.len(), 0);
+        assert_eq!(tape.bytes(), 0);
+        assert_eq!(tape.oldest(), 500);
     }
 }
